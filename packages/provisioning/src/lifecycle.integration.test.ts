@@ -215,7 +215,8 @@ describe.skipIf(!enabled)("M05 instance lifecycle on K3s", () => {
     expect(row.observed_generation).toBe(row.generation);
     const deployment = await apps.readNamespacedDeployment({ name: GATEWAY_NAME, namespace: a.namespace });
     const container = deployment.spec!.template.spec!.containers[0]!;
-    expect(container.resources?.limits?.memory).toBe("4096Mi");
+    // Kubernetes stores quantities canonically: 4096Mi reads back as 4Gi.
+    expect(container.resources?.limits?.memory).toBe("4Gi");
     expect(deployment.status?.readyReplicas).toBe(1);
     const state = await core.readNamespacedPersistentVolumeClaim({ name: PVC.state, namespace: a.namespace });
     expect(state.spec?.resources?.requests?.storage).toBe("5Gi");
