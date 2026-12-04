@@ -1,0 +1,7 @@
+packages:
+  - apps/*
+  - packages/*
+allowBuilds:
+  esbuild: true
+  # Optional native accelerator for msgpackr (via BullMQ); the pure-JS fallback is used instead.
+  msgpackr-extract: false

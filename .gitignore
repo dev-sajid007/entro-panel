@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.env
+coverage/
+playwright-report/
+test-results/
+*.tsbuildinfo
+infra/dev-k3s/.kube/
+infra/dev-k3s/openclaw/.rendered.yaml
+infra/dev-k3s/openclaw/.pre.yaml

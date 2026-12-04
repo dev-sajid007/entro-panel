@@ -1,0 +1,46 @@
+{
+  "name": "entropanel",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.23.0",
+  "engines": {
+    "node": ">=24.7 <25"
+  },
+  "scripts": {
+    "dev": "pnpm --parallel --filter @entro/api --filter @entro/web dev",
+    "dev:worker": "pnpm --filter @entro/worker dev",
+    "instance:create": "node --env-file-if-exists=.env --import tsx apps/worker/src/cli.ts create",
+    "instance:status": "node --env-file-if-exists=.env --import tsx apps/worker/src/cli.ts status",
+    "admin:setup-code": "node --env-file-if-exists=.env --import tsx apps/api/src/cli.ts setup-code",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint apps packages",
+    "test": "vitest run apps packages",
+    "test:k8s": "ENTRO_K8S_INTEGRATION=1 vitest run packages/kubernetes/src/client",
+    "test:m03": "ENTRO_M03_INTEGRATION=1 vitest run packages/provisioning/src/provisioning.integration.test.ts",
+    "test:m05": "ENTRO_M05_INTEGRATION=1 vitest run packages/provisioning/src/lifecycle.integration.test.ts",
+    "build": "tsc -p tsconfig.server.json && pnpm --filter @entro/web build",
+    "start:api": "node --env-file-if-exists=.env dist/apps/api/src/index.js",
+    "start:worker": "node --env-file-if-exists=.env dist/apps/worker/src/index.js",
+    "db:migrate": "node --env-file-if-exists=.env --import tsx packages/database/src/migrate.ts",
+    "test:e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2",
+    "@types/node": "^24.19.4",
+    "eslint": "^9.39.5",
+    "tsx": "4.23.15",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "8.74.0",
+    "vite": "8.4.1",
+    "vitest": "5.1.2"
+  },
+  "dependencies": {
+    "@hono/node-server": "2.1.11",
+    "@kubernetes/client-node": "2.0.2",
+    "drizzle-orm": "0.45.4",
+    "hono": "4.13.23",
+    "ioredis": "6.1.1",
+    "pg": "8.23.1",
+    "zod": "4.6.7"
+  }
+}

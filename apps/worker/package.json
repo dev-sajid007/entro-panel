@@ -1,0 +1,1 @@
+{"name":"@entro/worker","private":true,"type":"module","scripts":{"dev":"node --env-file-if-exists=../../.env --watch --import tsx src/index.ts"},"dependencies":{"bullmq":"6.7.8","ioredis":"6.1.1","pg":"8.23.1","@kubernetes/client-node":"2.0.2"},"devDependencies":{"@types/pg":"8.23.1"}}

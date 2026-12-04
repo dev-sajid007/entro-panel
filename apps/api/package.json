@@ -1,0 +1,1 @@
+{"name":"@entro/api","private":true,"type":"module","scripts":{"dev":"node --env-file-if-exists=../../.env --watch --import tsx src/index.ts"},"dependencies":{"@hono/node-server":"2.1.11","hono":"4.13.23","ioredis":"6.1.1","pg":"8.23.1"},"devDependencies":{"@types/pg":"8.23.1"}}

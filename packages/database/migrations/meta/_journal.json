@@ -1,0 +1,41 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1796319287554,
+      "tag": "0000_init_clusters",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796388052945,
+      "tag": "0001_instances_operations_outbox",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796388067717,
+      "tag": "0002_state_checks_and_seed",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796389455673,
+      "tag": "0003_auth_sessions_audit",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796390888347,
+      "tag": "0004_lifecycle_revisions",
+      "breakpoints": true
+    }
+  ]
+}

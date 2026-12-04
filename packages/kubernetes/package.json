@@ -1,0 +1,1 @@
+{"name":"@entro/kubernetes","private":true,"type":"module","dependencies":{"@kubernetes/client-node":"2.0.2"}}

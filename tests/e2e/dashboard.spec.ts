@@ -1,0 +1,220 @@
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
+import { expect, test, type Page } from "@playwright/test";
+import pg from "pg";
+
+/**
+ * Runs in order against the e2e API, whose database starts empty (see tests/e2e/server.ts).
+ * The admin password is generated per run and never printed.
+ */
+test.describe.configure({ mode: "serial" });
+
+if (!process.env.CI && existsSync(".env")) process.loadEnvFile(".env");
+const e2eDatabaseUrl = (() => {
+  const url = new URL(process.env.DATABASE_URL ?? "postgresql://localhost/entropanel");
+  url.pathname = `/${process.env.E2E_DATABASE ?? "entropanel_e2e"}`;
+  return url.toString();
+})();
+
+const EMAIL = "e2e-admin@example.test";
+const PASSWORD = `e2e ${randomBytes(12).toString("base64url")}`;
+
+function issueSetupCode(): string {
+  const output = execFileSync(process.execPath, ["--import", "tsx", "apps/api/src/cli.ts", "setup-code"], {
+    env: { ...process.env, DATABASE_URL: e2eDatabaseUrl },
+    encoding: "utf8",
+  });
+  const code = /Setup code: (\S+)/.exec(output)?.[1];
+  if (!code) throw new Error("The setup-code command did not print a code.");
+  return code;
+}
+
+async function signIn(page: Page, password = PASSWORD) {
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+  await page.getByLabel("Email").fill(EMAIL);
+  await page.getByLabel("Password").fill(password);
+  await page.getByRole("button", { name: "Sign in" }).click();
+}
+
+test("creates the first admin with a one-time setup code", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: "Create admin account" })).toBeVisible();
+  await expect(page.getByText("pnpm admin:setup-code")).toBeVisible();
+
+  await page.getByLabel("Setup code").fill("AAAA-AAAA-AAAA-AAAA-AAAA");
+  await page.getByLabel("Email").fill(EMAIL);
+  await page.getByLabel("Password", { exact: true }).fill(PASSWORD);
+  await page.getByLabel("Confirm password").fill(PASSWORD);
+  await page.getByRole("button", { name: "Create admin account" }).click();
+  await expect(page.getByText("Setup code is wrong, used or expired.")).toBeVisible();
+
+  await page.getByLabel("Setup code").fill(issueSetupCode());
+  await page.getByRole("button", { name: "Create admin account" }).click();
+  await expect(page.getByRole("heading", { name: "Overview" })).toBeVisible();
+  await expect(page.getByText(EMAIL)).toBeVisible();
+
+  const cookies = await page.context().cookies();
+  const session = cookies.find((cookie) => cookie.name === "entro_session");
+  expect(session).toMatchObject({ httpOnly: true, sameSite: "Strict" });
+  // The session token is not reachable from page script.
+  expect(await page.evaluate(() => document.cookie)).not.toContain("entro_session");
+});
+
+test("rejects a wrong password and signs in with the right one", async ({ page }) => {
+  await signIn(page, "definitely not the password");
+  await expect(page.getByRole("alert")).toHaveText("Email or password is incorrect.");
+  await expect(page.getByLabel("Password")).toHaveValue("");
+  await page.getByLabel("Password").fill(PASSWORD);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByRole("heading", { name: "Overview" })).toBeVisible();
+});
+
+test("shows cluster setup state and refreshes through the API", async ({ page }) => {
+  await signIn(page);
+  await expect(page.getByRole("heading", { name: "Connect your cluster" })).toBeVisible();
+  const refresh = page.waitForResponse("**/api/v1/clusters/primary/health");
+  await page.getByRole("button", { name: "Refresh status" }).click();
+  expect((await refresh).ok()).toBe(true);
+
+  await page.setViewportSize({ width: 375, height: 812 });
+  await expect(page.getByRole("heading", { name: "Primary cluster" })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(375);
+});
+
+test("shows the last response as stale after a refresh fails", async ({ page }) => {
+  await signIn(page);
+  await expect(page.getByText("Setup required")).toBeVisible();
+  await page.route("**/api/v1/clusters/primary/health", (route) => route.abort());
+  await page.getByRole("button", { name: "Refresh status" }).click();
+  await expect(page.getByText("Stale", { exact: true })).toBeVisible();
+  await expect(page.getByRole("status").filter({ hasText: "refresh failed" })).toHaveText("The refresh failed. Showing the last response.");
+});
+
+test("creates an instance and finds it in the inventory", async ({ page }) => {
+  await signIn(page);
+  await page.getByRole("navigation").getByRole("link", { name: "Instances" }).click();
+  await expect(page.getByText("No instances yet.")).toBeVisible();
+  await page.getByRole("link", { name: "New instance" }).click();
+
+  await page.getByLabel("Name").fill("E2E Gateway");
+  await page.getByLabel(/^Standard/).check();
+  await page.getByRole("button", { name: "Create instance" }).click();
+
+  await expect(page.getByRole("heading", { name: "E2E Gateway" })).toBeVisible();
+  await expect(page.getByText("Create is waiting for a worker.")).toBeVisible();
+  await expect(page.getByRole("region", { name: "Details" }).getByText("Standard", { exact: true })).toBeVisible();
+
+  await page.getByRole("link", { name: "Instances" }).first().click();
+  const row = page.getByRole("row", { name: /E2E Gateway/ });
+  await expect(row).toContainText("Pending");
+  await page.getByRole("searchbox", { name: "Search instances" }).fill("nothing-like-this");
+  await expect(page.getByText("No instances match these filters.")).toBeVisible();
+
+  await page.getByRole("navigation").getByRole("link", { name: "Overview" }).click();
+  await expect(page.getByRole("link", { name: "E2E Gateway" })).toBeVisible();
+});
+
+/** There is no worker in e2e runs: this finishes an instance's active operation the way the worker would. */
+async function settle(name: string, observed: string, sql = "") {
+  const pool = new pg.Pool({ connectionString: e2eDatabaseUrl, max: 1 });
+  try {
+    await pool.query(
+      `update operations set status = 'SUCCEEDED', finished_at = now()
+        where instance_id = (select id from instances where name = $1) and status in ('QUEUED', 'RUNNING')`,
+      [name],
+    );
+    await pool.query(
+      `update instances set observed_state = $2, observed_generation = generation,
+              initialized_at = coalesce(initialized_at, now()) ${sql} where name = $1`,
+      [name, observed],
+    );
+  } finally {
+    await pool.end();
+  }
+}
+
+test("stops, resizes, retries and deletes an instance", async ({ page }) => {
+  await signIn(page);
+  await settle("E2E Gateway", "RUNNING");
+  await page.getByRole("navigation").getByRole("link", { name: "Instances" }).click();
+  await page.getByRole("link", { name: "E2E Gateway" }).click();
+  await expect(page.getByRole("button", { name: "Start" })).toHaveCount(0);
+
+  await page.getByRole("button", { name: "Stop" }).click();
+  const stopDialog = page.getByRole("dialog", { name: "Stop E2E Gateway?" });
+  await expect(stopDialog).toContainText("volumes and credentials are kept");
+  await stopDialog.getByRole("button", { name: "Stop" }).click();
+  await expect(page.getByText("Stop is waiting for a worker.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Delete" })).toBeDisabled();
+
+  await settle("E2E Gateway", "STOPPED");
+  await expect(page.getByRole("button", { name: "Start" })).toBeVisible({ timeout: 10_000 });
+
+  await page.getByLabel(/^Heavy/).check();
+  await page.getByRole("button", { name: "Apply profile" }).click();
+  await expect(page.getByText("Update is waiting for a worker.")).toBeVisible();
+
+  // The update fails; the admin retries it from the failure notice.
+  const pool = new pg.Pool({ connectionString: e2eDatabaseUrl, max: 1 });
+  await pool.query(
+    `update operations set status = 'FAILED', error_code = 'GATEWAY_TIMEOUT', error_summary = 'The Gateway did not become ready in time.', finished_at = now()
+      where type = 'UPDATE' and status = 'QUEUED'`,
+  );
+  await pool.end();
+  await expect(page.getByText("Update failed (GATEWAY_TIMEOUT)")).toBeVisible({ timeout: 10_000 });
+  await page.getByRole("button", { name: "Retry update" }).click();
+  await expect(page.getByText("Update is waiting for a worker.")).toBeVisible();
+  await settle("E2E Gateway", "STOPPED");
+
+  const revisions = page.getByRole("region", { name: "Revisions" });
+  await expect(revisions.getByRole("row")).toHaveCount(4, { timeout: 10_000 });
+  await expect(revisions.getByRole("row").nth(1)).toContainText("Heavy");
+
+  await page.getByRole("button", { name: "Delete" }).click();
+  const deleteDialog = page.getByRole("dialog", { name: "Delete E2E Gateway?" });
+  const confirm = deleteDialog.getByRole("button", { name: "Delete and keep data" });
+  await expect(confirm).toBeDisabled();
+  await deleteDialog.getByLabel("Type E2E Gateway to confirm").fill("E2E Gateway");
+  await confirm.click();
+  await expect(page.getByText("Delete is waiting for a worker.")).toBeVisible();
+
+  await settle("E2E Gateway", "DELETED", ", data_retained_at = now()");
+  await expect(page.getByRole("button", { name: "Purge data" })).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByText("Deleted with its data kept.")).toBeVisible();
+});
+
+test("returns to sign-in when the session ends", async ({ page }) => {
+  await signIn(page);
+  await expect(page.getByRole("heading", { name: "Overview" })).toBeVisible();
+  await page.context().clearCookies();
+  await page.getByRole("navigation").getByRole("link", { name: "Settings" }).click();
+  await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+  await expect(page.getByText("Your session ended. Sign in again to continue.")).toBeVisible();
+});
+
+test("signs out and lists security activity", async ({ page }) => {
+  await signIn(page);
+  await page.getByRole("navigation").getByRole("link", { name: "Settings" }).click();
+  const activity = page.getByRole("region", { name: "Security activity" });
+  const rows = activity.getByRole("row");
+  await expect(rows.filter({ hasText: "Admin account setup" }).filter({ hasText: "Succeeded" })).toHaveCount(1);
+  await expect(rows.filter({ hasText: "Admin account setup" }).filter({ hasText: "Failed" })).toHaveCount(1);
+  await expect(rows.filter({ hasText: "Sign-in" }).filter({ hasText: "Failed" })).toHaveCount(1);
+
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+  await page.goto("/#/settings");
+  await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+});
+
+test("the API refuses unauthenticated and cross-site requests", async ({ request }) => {
+  expect((await request.get("/api/v1/instances")).status()).toBe(401);
+  expect((await request.get("/api/v1/audit-logs")).status()).toBe(401);
+  const crossSite = await request.post("/api/v1/auth/login", {
+    headers: { Origin: "https://evil.example" },
+    data: { email: EMAIL, password: PASSWORD },
+  });
+  expect(crossSite.status()).toBe(403);
+});

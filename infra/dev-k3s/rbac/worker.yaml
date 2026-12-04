@@ -1,0 +1,161 @@
+# Least-privilege identity for the EntroPanel provisioning worker.
+#
+# Cluster scope: the worker may manage namespaces, read PersistentVolumes (to verify cleanup) and
+# create one kind of RoleBinding. It has no cluster-wide access to Secrets, Pods or workloads.
+# Namespace scope: inside each instance namespace it binds itself to entropanel-instance-manager,
+# which covers only the object kinds an instance uses. No pods/exec, no bare Pod creation.
+# Admission policies below limit the namespaces and bindings it can create to the managed pattern.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: entropanel-system
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: entropanel-worker
+  namespace: entropanel-system
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: entropanel-worker
+rules:
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [get, list, watch, create, patch, delete]
+  - apiGroups: [""]
+    resources: [persistentvolumes]
+    verbs: [get, list, watch]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [rolebindings]
+    verbs: [get, create, patch]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterroles]
+    verbs: [bind]
+    resourceNames: [entropanel-instance-manager]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: entropanel-worker
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: entropanel-worker
+subjects:
+  - kind: ServiceAccount
+    name: entropanel-worker
+    namespace: entropanel-system
+---
+# Bound per instance namespace only (never cluster-wide).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: entropanel-instance-manager
+rules:
+  - apiGroups: [""]
+    resources: [resourcequotas, limitranges, serviceaccounts, persistentvolumeclaims, services, secrets]
+    verbs: [get, list, watch, create, patch, update, delete]
+  - apiGroups: [""]
+    resources: [pods, pods/log, events]
+    verbs: [get, list, watch]
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [get, list, watch, create, patch, update, delete]
+  - apiGroups: [apps]
+    resources: [deployments, deployments/scale]
+    verbs: [get, list, watch, create, patch, update, delete]
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [get, list, watch, create, patch, update, delete]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: entropanel-worker-namespaces
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [namespaces]
+  matchConditions:
+    - name: is-worker
+      expression: request.userInfo.username == "system:serviceaccount:entropanel-system:entropanel-worker"
+  variables:
+    - name: ns
+      expression: 'request.operation == "DELETE" ? oldObject : object'
+    - name: labels
+      expression: 'has(variables.ns.metadata.labels) ? variables.ns.metadata.labels : {}'
+    - name: oldLabels
+      expression: 'request.operation == "UPDATE" && has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}'
+  validations:
+    - expression: variables.ns.metadata.name.matches("^oc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+      message: The worker may only manage namespaces named oc-<uuid>.
+    - expression: >-
+        "app.kubernetes.io/managed-by" in variables.labels &&
+        variables.labels["app.kubernetes.io/managed-by"] == "entropanel" &&
+        "entropanel.io/instance-id" in variables.labels &&
+        "oc-" + variables.labels["entropanel.io/instance-id"] == variables.ns.metadata.name
+      message: The worker may only manage namespaces labelled as its own instance namespace.
+    - expression: >-
+        request.operation != "UPDATE" || (
+        "app.kubernetes.io/managed-by" in variables.oldLabels &&
+        variables.oldLabels["app.kubernetes.io/managed-by"] == "entropanel" &&
+        "entropanel.io/instance-id" in variables.oldLabels &&
+        "oc-" + variables.oldLabels["entropanel.io/instance-id"] == object.metadata.name)
+      message: The worker may not adopt a namespace it did not create.
+    - expression: >-
+        request.operation == "DELETE" || (
+        "pod-security.kubernetes.io/enforce" in variables.labels &&
+        variables.labels["pod-security.kubernetes.io/enforce"] == "restricted")
+      message: Instance namespaces must enforce the restricted Pod Security Standard.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: entropanel-worker-namespaces
+spec:
+  policyName: entropanel-worker-namespaces
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: entropanel-worker-rolebindings
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [rbac.authorization.k8s.io]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [rolebindings]
+  matchConditions:
+    - name: is-worker
+      expression: request.userInfo.username == "system:serviceaccount:entropanel-system:entropanel-worker"
+  validations:
+    - expression: request.namespace.matches("^oc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+      message: The worker may only create RoleBindings in instance namespaces.
+    - expression: object.roleRef.kind == "ClusterRole" && object.roleRef.name == "entropanel-instance-manager"
+      message: The worker may only bind entropanel-instance-manager.
+    - expression: >-
+        has(object.subjects) && size(object.subjects) == 1 &&
+        object.subjects[0].kind == "ServiceAccount" &&
+        object.subjects[0].name == "entropanel-worker" &&
+        object.subjects[0].namespace == "entropanel-system"
+      message: The worker may only bind itself.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: entropanel-worker-rolebindings
+spec:
+  policyName: entropanel-worker-rolebindings
+  validationActions: [Deny]
