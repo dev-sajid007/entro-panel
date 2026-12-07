@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { defineConfig, devices } from "@playwright/test";
 
 /**
@@ -20,6 +21,8 @@ export default defineConfig({
         ENTRO_API_PORT: API_PORT,
         ENTRO_ALLOWED_ORIGINS: WEB_ORIGIN,
         ENTRO_RATE_LIMIT_PREFIX: "entropanel-e2e:rl:",
+        // Throwaway key per run: e2e credentials are fake and never reach a worker.
+        ENTRO_CREDENTIAL_KEY: randomBytes(32).toString("base64"),
       },
     },
     {

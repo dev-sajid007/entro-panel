@@ -1,7 +1,59 @@
-import type { RuntimeContract } from "./contracts.js";
+import type { ManagedModelConfig, ModelProvider, RuntimeContract } from "./contracts.js";
 
 const HOME = "/home/node";
 const STATE = `${HOME}/.openclaw`;
+
+/**
+ * Approved providers for 2026.10.34, verified offline against the pinned image (2026-12-07):
+ * the bundled anthropic, openai, google and openrouter plugins read the listed env vars, and the
+ * image has no DeepSeek plugin, so DeepSeek is a fixed OpenAI-compatible custom provider whose key
+ * is an env SecretRef (the key is never written to openclaw.json). See docs/m05-model-configuration.md.
+ */
+const PROVIDERS_2026_10_34: readonly ModelProvider[] = [
+  { id: "anthropic", label: "Anthropic", envVar: "ANTHROPIC_API_KEY", suggestedModels: ["claude-sonnet-4-6", "claude-opus-4-6"] },
+  { id: "openai", label: "OpenAI", envVar: "OPENAI_API_KEY", suggestedModels: ["gpt-6-astra", "gpt-5.6-luna"] },
+  { id: "google", label: "Google Gemini", envVar: "GEMINI_API_KEY", suggestedModels: ["gemini-2.5-pro"] },
+  { id: "openrouter", label: "OpenRouter", envVar: "OPENROUTER_API_KEY", suggestedModels: [] },
+  {
+    id: "deepseek",
+    label: "DeepSeek",
+    envVar: "DEEPSEEK_API_KEY",
+    suggestedModels: ["deepseek-chat", "deepseek-reasoner"],
+    fixedModels: ["deepseek-chat", "deepseek-reasoner"],
+    customProvider: {
+      baseUrl: "https://api.deepseek.com/v1",
+      api: "openai-completions",
+      apiKey: { source: "env", provider: "default", id: "DEEPSEEK_API_KEY" },
+      models: [
+        { id: "deepseek-chat", name: "DeepSeek Chat" },
+        { id: "deepseek-reasoner", name: "DeepSeek Reasoner" },
+      ],
+    },
+  },
+];
+
+const CLI = ["node", "openclaw.mjs"] as const;
+
+/**
+ * 2026.10.34 behaviour: `config set` refuses model ids missing from the (empty, offline) catalog,
+ * while `models set` saves them with a warning, so the default model goes through `models set`.
+ * `config unset` fails on absent paths, so nothing is ever unset: a removed custom provider stays
+ * defined but leaves the allowlist. `--replace` of an identical provider is a no-op.
+ */
+function configCommands_2026_10_34(config: ManagedModelConfig): string[][] {
+  const commands: string[][] = [];
+  for (const id of config.providers) {
+    const provider = PROVIDERS_2026_10_34.find((p) => p.id === id);
+    if (provider?.customProvider) {
+      commands.push([...CLI, "config", "set", "--strict-json", "--replace", `models.providers.${provider.id}`, JSON.stringify(provider.customProvider)]);
+    }
+  }
+  const allow = [...config.providers].sort().map((id) => `${id}/*`);
+  commands.push([...CLI, "config", "set", "--strict-json", "agents.defaults.modelPolicy.allow", JSON.stringify(allow)]);
+  commands.push([...CLI, "models", "set", config.primaryModel]);
+  commands.push([...CLI, "config", "validate", "--json"]);
+  return commands;
+}
 
 /**
  * OpenClaw 2026.10.34 (extended-stable on 2026-12-03), verified by the M01 smoke test.
@@ -59,7 +111,9 @@ export const openclaw_2026_10_34: RuntimeContract = {
     "--token",
     "$(OPENCLAW_GATEWAY_TOKEN)",
   ],
-  adapterVersion: "openclaw-2026.10.34/1",
+  modelProviders: PROVIDERS_2026_10_34,
+  configCommands: configCommands_2026_10_34,
+  adapterVersion: "openclaw-2026.10.34/2",
   probes: { startup: "/startupz", readiness: "/readyz", liveness: "/healthz" },
   minMemoryRequestMiB: 1536,
   minMemoryLimitMiB: 2560,

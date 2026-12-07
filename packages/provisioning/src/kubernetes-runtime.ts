@@ -138,6 +138,38 @@ export function createKubernetesRuntime(options: KubernetesRuntimeOptions): Inst
       await provisioner.deleteInstance(context.instanceId);
     },
 
+    async writeCredentials(context, set, remove) {
+      if (Object.keys(set).length === 0 && remove.length === 0) return;
+      await provisioner.updateProviderSecret(context.instanceId, set, remove);
+    },
+
+    async applyConfig(context, configuration, attempt, heartbeat) {
+      // One Job per revision and attempt, so a retried operation never sees an earlier failed Job.
+      const name = `config-r${configuration.revision}-a${attempt}`;
+      const commands = context.runtime.configCommands(configuration.config);
+      await provisioner.apply([resources(context).configJob(name, commands)]);
+      try {
+        await waitFor(
+          timeouts.initMs,
+          heartbeat,
+          async () => {
+            const state = await provisioner.jobState(context.instanceId, name);
+            if (state === "failed") {
+              throw new ProvisioningError(
+                "CONFIG_REJECTED",
+                "OpenClaw rejected the model configuration. Check the model name; the previous model setting was kept.",
+                false,
+              );
+            }
+            return state === "complete";
+          },
+          new ProvisioningError("CONFIG_TIMEOUT", "The configuration Job did not finish in time.", true),
+        );
+      } finally {
+        await provisioner.deleteJob(context.instanceId, name);
+      }
+    },
+
     async verifyHealth(context, attempt, heartbeat) {
       const name = healthCheckJobName(attempt);
       await provisioner.apply([buildHealthCheckJob(context.instanceId, context.runtime, attempt)]);

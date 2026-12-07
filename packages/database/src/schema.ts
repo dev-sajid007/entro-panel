@@ -1,6 +1,8 @@
 import { sql } from "drizzle-orm";
 import {
+  boolean,
   check,
+  customType,
   index,
   integer,
   jsonb,
@@ -10,6 +12,8 @@ import {
   uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
+
+const bytea = customType<{ data: Buffer }>({ dataType: () => "bytea" });
 
 const timestamps = {
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
@@ -102,7 +106,7 @@ export const instanceResources = pgTable(
   ],
 );
 
-export const OPERATION_TYPES = ["CREATE", "START", "STOP", "RESTART", "UPDATE", "DELETE"] as const;
+export const OPERATION_TYPES = ["CREATE", "START", "STOP", "RESTART", "UPDATE", "DELETE", "CONFIGURE"] as const;
 export const OPERATION_STATUSES = ["QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED"] as const;
 
 export const operations = pgTable(
@@ -250,4 +254,67 @@ export const instanceRevisions = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (t) => [uniqueIndex("instance_revisions_instance_generation_key").on(t.instanceId, t.generation)],
+);
+
+export const CONFIG_STATUSES = ["PENDING", "APPLIED", "FAILED", "SUPERSEDED"] as const;
+
+/**
+ * Managed OpenClaw model configuration, one row per revision. Holds only the EntroPanel-owned,
+ * non-secret subset (default model and enabled providers); never credentials.
+ */
+export const instanceConfigs = pgTable(
+  "instance_configs",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    instanceId: uuid("instance_id").notNull().references(() => instances.id, { onDelete: "cascade" }),
+    revision: integer("revision").notNull(),
+    desiredConfigJson: jsonb("desired_config_json").notNull(),
+    status: text("status", { enum: CONFIG_STATUSES }).notNull().default("PENDING"),
+    operationId: uuid("operation_id").references(() => operations.id),
+    actorId: text("actor_id").notNull(),
+    appliedAt: timestamp("applied_at", { withTimezone: true }),
+    ...timestamps,
+  },
+  (t) => [uniqueIndex("instance_configs_instance_revision_key").on(t.instanceId, t.revision)],
+);
+
+/**
+ * Metadata about provider credentials. The values live only in the instance's Kubernetes Secret;
+ * `secret_ref` names where. `applied_version` trails `rotation_version` until the worker has written it.
+ */
+export const instanceSecrets = pgTable(
+  "instance_secrets",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    instanceId: uuid("instance_id").notNull().references(() => instances.id, { onDelete: "cascade" }),
+    logicalKey: text("logical_key").notNull(),
+    secretRef: text("secret_ref").notNull(),
+    rotationVersion: integer("rotation_version").notNull().default(1),
+    appliedVersion: integer("applied_version"),
+    /** Removal requested; the row is deleted once the worker has removed the value. */
+    removing: boolean("removing").notNull().default(false),
+    updatedBy: text("updated_by").notNull(),
+    ...timestamps,
+  },
+  (t) => [uniqueIndex("instance_secrets_instance_key").on(t.instanceId, t.logicalKey)],
+);
+
+/**
+ * Short-lived, encrypted hand-off of a credential from the API to the worker (AES-256-GCM).
+ * The ciphertext is erased once the operation succeeds or is cancelled, and rows expire.
+ */
+export const credentialStaging = pgTable(
+  "credential_staging",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    instanceId: uuid("instance_id").notNull().references(() => instances.id, { onDelete: "cascade" }),
+    operationId: uuid("operation_id").references(() => operations.id),
+    logicalKey: text("logical_key").notNull(),
+    encryptedPayload: bytea("encrypted_payload"),
+    keyVersion: text("key_version").notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    consumedAt: timestamp("consumed_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [index("credential_staging_expires_idx").on(t.expiresAt).where(sql`${t.encryptedPayload} is not null`)],
 );

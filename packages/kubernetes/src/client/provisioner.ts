@@ -10,8 +10,8 @@ import {
   type V1Namespace,
   type V1Secret,
 } from "@kubernetes/client-node";
-import { buildWorkerRoleBinding, type InstanceResources, type WorkerIdentity } from "../templates/instance.js";
-import { FIELD_MANAGER, instanceNamespace, isManagedBy } from "../templates/labels.js";
+import { buildWorkerRoleBinding, PROVIDER_SECRET, type InstanceResources, type WorkerIdentity } from "../templates/instance.js";
+import { COMPONENT_LABEL, FIELD_MANAGER, instanceLabels, instanceNamespace, isManagedBy } from "../templates/labels.js";
 
 /** An object with the instance's name exists but EntroPanel did not create it for this instance. */
 export class NamespaceCollisionError extends Error {
@@ -64,6 +64,11 @@ export interface InstanceProvisioner {
   deleteWorkload(instanceId: string, name: string): Promise<void>;
   /** True when the instance namespace exists and is managed for this instance. */
   namespaceExists(instanceId: string): Promise<boolean>;
+  /**
+   * Sets and removes keys of the provider-credentials Secret with a JSON merge patch, creating it
+   * if missing. Other keys are untouched. Idempotent. Values are never logged or returned.
+   */
+  updateProviderSecret(instanceId: string, set: Readonly<Record<string, string>>, remove: readonly string[]): Promise<void>;
 }
 
 export type JobState = "missing" | "running" | "complete" | "failed";
@@ -160,6 +165,43 @@ export function createInstanceProvisioner(config: KubeConfig, options: Provision
       await apply([buildWorkerRoleBinding(instanceId, options.worker)]);
       // The worker's in-namespace permissions come from the binding just created.
       await apply(resources.baseline, { retryForbidden: true });
+    },
+
+    async updateProviderSecret(instanceId, set, remove) {
+      const namespace = instanceNamespace(instanceId);
+      for (const name of [...Object.keys(set), ...remove]) {
+        if (!/^[A-Z][A-Z0-9_]{0,127}$/.test(name)) throw new Error("Provider secret keys must be environment variable names.");
+      }
+      const data: Record<string, string | null> = {};
+      for (const name of remove) data[name] = null;
+      for (const [name, value] of Object.entries(set)) data[name] = Buffer.from(value, "utf8").toString("base64");
+      const metadata = { name: PROVIDER_SECRET, namespace, labels: { ...instanceLabels(instanceId), [COMPONENT_LABEL]: "gateway" } };
+      try {
+        await withRetry(() =>
+          objects.patch(
+            { apiVersion: "v1", kind: "Secret", metadata, data } as KubernetesObject,
+            undefined,
+            undefined,
+            FIELD_MANAGER,
+            undefined,
+            PatchStrategy.MergePatch,
+          ),
+        );
+      } catch (error) {
+        if (!isApiStatus(error, 404)) throw error;
+        const initial = Object.fromEntries(Object.entries(data).filter((entry): entry is [string, string] => entry[1] !== null));
+        try {
+          await withRetry(() =>
+            objects.create({ apiVersion: "v1", kind: "Secret", type: "Opaque", metadata, data: initial } as KubernetesObject, undefined, undefined, FIELD_MANAGER),
+          );
+        } catch (createError) {
+          // Created concurrently by an earlier attempt: patch again.
+          if (!isApiStatus(createError, 409)) throw createError;
+          await withRetry(() =>
+            objects.patch({ apiVersion: "v1", kind: "Secret", metadata, data } as KubernetesObject, undefined, undefined, FIELD_MANAGER, undefined, PatchStrategy.MergePatch),
+          );
+        }
+      }
     },
 
     async ensureSecret(secret) {

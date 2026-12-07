@@ -135,11 +135,60 @@ async function settle(name: string, observed: string, sql = "") {
   }
 }
 
+test("sets a provider key and default model without ever showing the key again", async ({ page }) => {
+  const fakeKey = `sk-ant-e2e-${randomBytes(12).toString("base64url")}`;
+  await signIn(page);
+  await settle("E2E Gateway", "RUNNING");
+  await page.getByRole("navigation").getByRole("link", { name: "Instances" }).click();
+  await expect(page.getByRole("heading", { name: "Instances" })).toBeVisible();
+  await page.getByRole("table").getByRole("link", { name: "E2E Gateway" }).click();
+
+  const panel = page.getByRole("region", { name: "Model configuration" });
+  await expect(panel).toContainText("Not configured");
+  const apply = panel.getByRole("button", { name: "Apply and restart" });
+  await expect(apply).toBeDisabled();
+
+  await panel.getByRole("listitem").filter({ hasText: "Anthropic" }).getByRole("button", { name: "Add key" }).click();
+  const keyField = panel.getByLabel("Anthropic API key");
+  await expect(keyField).toHaveAttribute("type", "password");
+  await keyField.fill(fakeKey);
+  await panel.getByLabel("Default model").fill("anthropic/claude-sonnet-4-6");
+  await apply.click();
+
+  await expect(page.getByText("Configure is waiting for a worker.")).toBeVisible();
+  await expect(panel.getByLabel("Anthropic API key")).toHaveCount(0);
+  await expect(panel).toContainText("Key set · version 1 · not applied yet");
+  await expect(panel).toContainText("Revision 1 · Applying");
+
+  // Finish the operation as the worker would.
+  const pool = new pg.Pool({ connectionString: e2eDatabaseUrl, max: 1 });
+  await pool.query("update instance_configs set status = 'APPLIED', applied_at = now()");
+  await pool.query("update instance_secrets set applied_version = rotation_version");
+  await pool.query("update credential_staging set encrypted_payload = null, consumed_at = now()");
+  await pool.end();
+  await settle("E2E Gateway", "RUNNING");
+  await expect(panel).toContainText("Revision 1 · Applied", { timeout: 10_000 });
+  await expect(panel).toContainText(/Key set · version 1 ·/);
+  await expect(panel.getByLabel("Default model")).toHaveValue("anthropic/claude-sonnet-4-6");
+
+  // A model from a provider without a key is refused with a clear message.
+  await panel.getByLabel("Default model").fill("openai/gpt-6-astra");
+  await apply.click();
+  await expect(panel.getByRole("alert")).toContainText("Add an API key for OpenAI");
+
+  // The key never appears again: not in the page, the API responses or local storage.
+  await page.reload();
+  expect(await page.content()).not.toContain(fakeKey);
+  const config = await page.evaluate(async () => (await fetch("/api/v1/instances").then((r) => r.text())) + JSON.stringify(localStorage) + JSON.stringify(sessionStorage));
+  expect(config).not.toContain(fakeKey);
+});
+
 test("stops, resizes, retries and deletes an instance", async ({ page }) => {
   await signIn(page);
   await settle("E2E Gateway", "RUNNING");
   await page.getByRole("navigation").getByRole("link", { name: "Instances" }).click();
-  await page.getByRole("link", { name: "E2E Gateway" }).click();
+  await expect(page.getByRole("heading", { name: "Instances" })).toBeVisible();
+  await page.getByRole("table").getByRole("link", { name: "E2E Gateway" }).click();
   await expect(page.getByRole("button", { name: "Start" })).toHaveCount(0);
 
   await page.getByRole("button", { name: "Stop" }).click();
@@ -169,7 +218,8 @@ test("stops, resizes, retries and deletes an instance", async ({ page }) => {
   await settle("E2E Gateway", "STOPPED");
 
   const revisions = page.getByRole("region", { name: "Revisions" });
-  await expect(revisions.getByRole("row")).toHaveCount(4, { timeout: 10_000 });
+  // Header, then generations 4 (resize), 3 (stop), 2 (configure) and 1 (create).
+  await expect(revisions.getByRole("row")).toHaveCount(5, { timeout: 10_000 });
   await expect(revisions.getByRole("row").nth(1)).toContainText("Heavy");
 
   await page.getByRole("button", { name: "Delete" }).click();

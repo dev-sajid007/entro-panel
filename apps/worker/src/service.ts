@@ -6,6 +6,7 @@ import { Redis } from "ioredis";
 import type pg from "pg";
 import { createInstanceProvisioner } from "../../../packages/kubernetes/src/client/provisioner.js";
 import type { WorkerIdentity } from "../../../packages/kubernetes/src/templates/instance.js";
+import type { CredentialKey } from "../../../packages/provisioning/src/credentials.js";
 import { runOperation, type RunOutcome } from "../../../packages/provisioning/src/engine.js";
 import { createKubernetesRuntime } from "../../../packages/provisioning/src/kubernetes-runtime.js";
 import {
@@ -28,6 +29,8 @@ export interface WorkerServiceConfig {
   /** How long a QUEUED operation with a published event may wait before its job is presumed lost. */
   readonly queuedGraceMs?: number;
   readonly pollMs?: number;
+  /** Decrypts staged provider keys for configure operations; without it they fail with CREDENTIAL_KEY_MISSING. */
+  readonly credentialKey?: CredentialKey | undefined;
   readonly log?: (event: Record<string, unknown>) => void;
 }
 
@@ -70,7 +73,7 @@ export async function startWorkerService(config: WorkerServiceConfig): Promise<W
 
   const provisioner = createInstanceProvisioner(config.kubeConfig, { worker: config.identity });
   const deps = {
-    store: createPostgresStore(config.pool),
+    store: createPostgresStore(config.pool, { credentialKey: config.credentialKey }),
     runtime: createKubernetesRuntime({
       provisioner,
       storageClassName: config.storageClassName,

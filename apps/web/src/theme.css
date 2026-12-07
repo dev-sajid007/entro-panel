@@ -194,3 +194,12 @@ body {
 .dialog h2 { font-size: 18px; margin-bottom: 10px; }
 .dialog p { font-size: 14px; line-height: 1.5; margin-bottom: 14px; }
 .dialog-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 8px; }
+
+/* Model configuration */
+.provider-list { list-style: none; display: grid; gap: 8px; margin-top: 10px; }
+.provider-row { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; justify-content: space-between; padding: 12px 14px; border: 1px solid var(--color-input); border-radius: 7px; }
+.provider-main { display: grid; gap: 2px; min-width: 0; }
+.provider-name { font-weight: 660; font-size: 14px; }
+.provider-status { color: var(--color-muted-foreground); font-size: 13px; }
+.provider-actions, .provider-input { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.provider-input input { min-width: min(320px, 100%); }

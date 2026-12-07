@@ -1,4 +1,5 @@
 import { isAbsolute } from "node:path";
+import { loadCredentialKey } from "../../../packages/provisioning/src/credentials.js";
 import { KubeConfig } from "@kubernetes/client-node";
 import { Redis } from "ioredis";
 import { connectDatabase } from "../../../packages/database/src/client.js";
@@ -63,6 +64,7 @@ if (!kubeconfigPath) {
     leaseMs: positiveInt("ENTRO_WORKER_LEASE_MS", 60_000),
     recoveryIntervalMs: positiveInt("ENTRO_WORKER_RECOVERY_INTERVAL_MS", 15_000),
     queuedGraceMs: positiveInt("ENTRO_WORKER_QUEUED_GRACE_MS", 30_000),
+    credentialKey: loadCredentialKey(),
   });
 }
 

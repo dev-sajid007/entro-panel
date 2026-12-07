@@ -34,7 +34,7 @@ export const operationSummary = z.object({
   id: z.uuid(),
   instanceId: z.uuid(),
   instanceName: z.string(),
-  type: z.enum(["CREATE", "START", "STOP", "RESTART", "UPDATE", "DELETE"]),
+  type: z.enum(["CREATE", "START", "STOP", "RESTART", "UPDATE", "DELETE", "CONFIGURE"]),
   status: z.enum(["QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED"]),
   stage: z.string().nullable(),
   attemptCount: z.number().int(),
@@ -128,6 +128,28 @@ export const lifecycleResponse = z.object({
   operationId: z.uuid(),
   replayed: z.boolean(),
 });
+
+/** Redacted managed model config. Credentials appear only as metadata (version and status). */
+export const instanceConfig = z.object({
+  revision: z.number().int(),
+  status: z.enum(["NONE", "PENDING", "APPLIED", "FAILED", "SUPERSEDED"]),
+  primaryModel: z.string().nullable(),
+  appliedAt: timestamp.nullable(),
+  updatedAt: timestamp.nullable(),
+  providers: z.array(z.object({
+    id: z.string(),
+    label: z.string(),
+    suggestedModels: z.array(z.string()),
+    fixedModels: z.array(z.string()).nullable(),
+    credential: z.object({
+      version: z.number().int(),
+      applied: z.boolean(),
+      removing: z.boolean(),
+      updatedAt: timestamp,
+    }).nullable(),
+  })),
+});
+export type InstanceConfig = z.infer<typeof instanceConfig>;
 
 export const auditEntry = z.object({
   id: z.uuid(),

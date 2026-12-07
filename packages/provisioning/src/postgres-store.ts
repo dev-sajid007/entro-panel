@@ -1,7 +1,9 @@
 import type pg from "pg";
 import { findRuntime } from "../../openclaw-sdk/src/catalog.js";
 import type { ResourceProfile } from "../../kubernetes/src/templates/profiles.js";
-import type { ClaimedOperation, OperationContext, OperationParams, OperationStore, Stage } from "./engine.js";
+import type { ManagedModelConfig } from "../../openclaw-sdk/src/contracts.js";
+import { decryptCredential, type CredentialKey } from "./credentials.js";
+import type { ClaimedOperation, Configuration, OperationContext, OperationParams, OperationStore, Stage } from "./engine.js";
 import { LeaseLostError, ProvisioningError } from "./errors.js";
 
 type Queryable = pg.Pool | pg.PoolClient;
@@ -29,7 +31,33 @@ async function inTransaction<T>(pool: pg.Pool, work: (client: pg.PoolClient) => 
   }
 }
 
-export function createPostgresStore(pool: pg.Pool): OperationStore {
+/** Configure bookkeeping on success. Each statement is a no-op for other operation types. */
+const CONFIGURE_SUCCEEDED = [
+  `update instance_configs c set status = 'APPLIED', applied_at = now(), updated_at = now()
+     from operations o
+    where o.id = $1 and o.type = 'CONFIGURE' and c.instance_id = o.instance_id
+      and c.revision = (o.params_json->>'configRevision')::int`,
+  `update instance_secrets s set applied_version = s.rotation_version, updated_at = now()
+     from operations o
+    where o.id = $1 and o.type = 'CONFIGURE' and s.instance_id = o.instance_id and not s.removing
+      and s.logical_key in (select c->>'provider' from jsonb_array_elements(coalesce(o.params_json->'credentials', '[]')) c)`,
+  `delete from instance_secrets s using operations o
+    where o.id = $1 and o.type = 'CONFIGURE' and s.instance_id = o.instance_id and s.removing
+      and s.logical_key in (select jsonb_array_elements_text(coalesce(o.params_json->'remove', '[]')))`,
+];
+
+/** Erases the staged ciphertexts of an operation (its own and, for retries, the original's). */
+const SCRUB_STAGED = `update credential_staging set encrypted_payload = null, consumed_at = coalesce(consumed_at, now())
+  where encrypted_payload is not null and id in (
+    select (c->>'stagingId')::uuid from operations o, jsonb_array_elements(coalesce(o.params_json->'credentials', '[]')) c
+     where o.id = $1)`;
+
+export interface PostgresStoreOptions {
+  /** Needed to decrypt staged provider keys for CONFIGURE operations. */
+  readonly credentialKey?: CredentialKey | undefined;
+}
+
+export function createPostgresStore(pool: pg.Pool, options: PostgresStoreOptions = {}): OperationStore {
   const interval = (ms: number) => `${Math.max(1, Math.round(ms))} milliseconds`;
 
   return {
@@ -98,6 +126,47 @@ export function createPostgresStore(pool: pg.Pool): OperationStore {
       } satisfies OperationContext;
     },
 
+    async loadConfiguration(operation, context): Promise<Configuration> {
+      const params = operation.params;
+      const revision = params.configRevision;
+      if (!Number.isInteger(revision)) {
+        throw new ProvisioningError("INVALID_OPERATION", "The configure operation has no config revision.", false);
+      }
+      const { rows } = await pool.query<{ desired_config_json: ManagedModelConfig }>(
+        "select desired_config_json from instance_configs where instance_id = $1 and revision = $2",
+        [operation.instanceId, revision],
+      );
+      if (!rows[0]) throw new ProvisioningError("CONFIG_MISSING", `Config revision ${revision} no longer exists.`, false);
+      const envVarOf = (provider: string) => {
+        const match = context.runtime.modelProviders.find((p) => p.id === provider);
+        if (!match) throw new ProvisioningError("PROVIDER_UNSUPPORTED", `Provider ${provider} is not supported by this runtime.`, false);
+        return match.envVar;
+      };
+      const set: Record<string, string> = {};
+      for (const { provider, stagingId } of params.credentials ?? []) {
+        const key = options.credentialKey;
+        if (!key) throw new ProvisioningError("CREDENTIAL_KEY_MISSING", "The worker has no ENTRO_CREDENTIAL_KEY to decrypt provider keys.", false);
+        const { rows: staged } = await pool.query<{ encrypted_payload: Buffer | null; key_version: string; live: boolean }>(
+          `select encrypted_payload, key_version, expires_at > now() as live from credential_staging
+            where id = $1 and instance_id = $2 and logical_key = $3`,
+          [stagingId, operation.instanceId, provider],
+        );
+        const row = staged[0];
+        if (!row?.encrypted_payload || !row.live) {
+          throw new ProvisioningError("CREDENTIAL_EXPIRED", `The ${provider} key is no longer available to the worker. Enter it again.`, false);
+        }
+        if (row.key_version !== key.version) {
+          throw new ProvisioningError("CREDENTIAL_KEY_MISMATCH", "The provider key was encrypted with a different credential key version.", false);
+        }
+        try {
+          set[envVarOf(provider)] = decryptCredential(key, row.encrypted_payload, { stagingId, instanceId: operation.instanceId, logicalKey: provider });
+        } catch {
+          throw new ProvisioningError("CREDENTIAL_UNREADABLE", "A staged provider key could not be decrypted.", false);
+        }
+      }
+      return { revision: revision!, config: rows[0].desired_config_json, set, remove: (params.remove ?? []).map(envVarOf) };
+    },
+
     async enterStage(operationId, owner, stage: Stage, leaseMs) {
       await fenced(
         pool,
@@ -149,6 +218,15 @@ export function createPostgresStore(pool: pg.Pool): OperationStore {
              from operations o where i.id = o.instance_id and ${FENCE}`,
           [operationId, owner, final.observedState, final.dataRetained === true, final.purged === true],
         );
+        for (const statement of CONFIGURE_SUCCEEDED) await client.query(statement, [operationId]);
+        await client.query(SCRUB_STAGED, [operationId]);
+        if (final.purged) {
+          await client.query(
+            `update credential_staging set encrypted_payload = null, consumed_at = coalesce(consumed_at, now())
+              where encrypted_payload is not null and instance_id = (select instance_id from operations where id = $1)`,
+            [operationId],
+          );
+        }
         await fenced(
           client,
           operationId,
@@ -182,6 +260,13 @@ export function createPostgresStore(pool: pg.Pool): OperationStore {
              from operations o where i.id = o.instance_id and ${FENCE}`,
           [operationId, owner],
         );
+        // Staged keys stay (until they expire) so the operation can be retried.
+        await client.query(
+          `update instance_configs c set status = 'FAILED', updated_at = now() from operations o
+            where o.id = $1 and o.type = 'CONFIGURE' and c.instance_id = o.instance_id
+              and c.revision = (o.params_json->>'configRevision')::int and c.status = 'PENDING'`,
+          [operationId],
+        );
         await fenced(
           client,
           operationId,
@@ -195,15 +280,18 @@ export function createPostgresStore(pool: pg.Pool): OperationStore {
     },
 
     async cancel(operationId, owner, reason) {
-      await fenced(
-        pool,
-        operationId,
-        `update operations o
-            set status = 'CANCELLED', finished_at = now(), lease_owner = null, lease_expires_at = null,
-                error_code = 'CANCELLED', error_summary = $3, updated_at = now()
-          where ${FENCE}`,
-        [operationId, owner, reason],
-      );
+      await inTransaction(pool, async (client) => {
+        await fenced(
+          client,
+          operationId,
+          `update operations o
+              set status = 'CANCELLED', finished_at = now(), lease_owner = null, lease_expires_at = null,
+                  error_code = 'CANCELLED', error_summary = $3, updated_at = now()
+            where ${FENCE}`,
+          [operationId, owner, reason],
+        );
+        await client.query(SCRUB_STAGED, [operationId]);
+      });
     },
   };
 }

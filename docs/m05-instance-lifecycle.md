@@ -1,6 +1,6 @@
 # M05 Instance lifecycle
 
-M05 lets the admin run instances after creating them: start, stop, restart, resize compute, delete and retry failed operations. Each action is a durable operation run by the M03 engine. Every change to the desired state or resources is recorded as a revision. Provider and model configuration with write-only credentials is the next part of M05 and is not built yet. Everything was verified locally on 2026-12-04. No VPS deployment was tested.
+M05 lets the admin run instances after creating them: start, stop, restart, resize compute, delete and retry failed operations. Each action is a durable operation run by the M03 engine. Every change to the desired state or resources is recorded as a revision. Provider and model configuration is covered in [its own record](m05-model-configuration.md). Everything was verified locally on 2026-12-04. No VPS deployment was tested.
 
 ## Actions
 
@@ -89,4 +89,3 @@ The inventory marks instances deleted with their data kept.
 - **Downtime.** Restart and resize of a running instance cause a short outage, because only one Gateway may use the state volume at a time.
 - **Kept data has no expiry.** Instances deleted with their data kept stay until an admin purges them. A retention policy is future work.
 - **Retry limits.** Only the latest failed operation can be retried. An older failure is replaced by the next request.
-- **Not yet built.** Provider and model configuration, with write-only credentials, is the next feature.

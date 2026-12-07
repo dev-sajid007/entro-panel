@@ -7,6 +7,7 @@ import { api, ApiError, errorMessage } from "../../lib/api.js";
 import { cpu, formatDateTime, formatRelative, mib, sentenceCase } from "../../lib/format.js";
 import { href, navigate } from "../../lib/router.js";
 import { OperationList } from "../overview/Overview.js";
+import { ModelConfigPanel } from "./ModelConfig.js";
 import { InstanceActions, ResizePanel, RetryButton, RevisionsPanel } from "./Lifecycle.js";
 import { isBusy, useInstance, useInstances, useRuntimeVersions } from "./queries.js";
 
@@ -238,6 +239,7 @@ export function InstanceDetailPage({ id }: { id: string }) {
           <div><dt>Update captures</dt><dd>{data.resources.captureStorageGib} GiB</dd></div>
         </dl>
       </Panel>
+      <ModelConfigPanel instance={data} />
       <ResizePanel instance={data} />
       <Panel title="Operations">
         {data.operations.length ? <OperationList operations={data.operations} showInstance={false} /> : <EmptyState>No operations yet.</EmptyState>}

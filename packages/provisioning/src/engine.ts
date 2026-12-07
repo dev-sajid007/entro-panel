@@ -1,4 +1,4 @@
-import type { RuntimeContract } from "../../openclaw-sdk/src/contracts.js";
+import type { ManagedModelConfig, RuntimeContract } from "../../openclaw-sdk/src/contracts.js";
 import type { ResourceProfile } from "../../kubernetes/src/templates/profiles.js";
 import { classifyError, LeaseLostError, ProvisioningError } from "./errors.js";
 
@@ -11,6 +11,8 @@ export const CREATE_STAGES = ["namespace", "secret", "init", "gateway", "health"
  * - Restart is a full stop then start, so two Gateways never write the same state volume.
  * - Update re-applies quota/limits and the Gateway with the new compute resources (storage is unchanged).
  * - Delete stops the Gateway, then either purges the namespace and volumes or keeps them locked.
+ * - Configure stops the Gateway, writes provider keys to their Secret and the managed model config
+ *   to the state volume (never two writers), then starts it again if it should be running.
  */
 export const OPERATION_STAGES = {
   CREATE: CREATE_STAGES,
@@ -19,6 +21,7 @@ export const OPERATION_STAGES = {
   RESTART: ["scale-down", "wait-stopped", "gateway", "health"],
   UPDATE: ["baseline", "gateway", "health"],
   DELETE: ["scale-down", "wait-stopped", "cleanup"],
+  CONFIGURE: ["scale-down", "wait-stopped", "credentials", "config", "gateway", "health"],
 } as const;
 
 export type OperationType = keyof typeof OPERATION_STAGES;
@@ -30,6 +33,22 @@ export type DeleteMode = "PURGE" | "RETAIN";
 
 export interface OperationParams {
   readonly deleteMode?: DeleteMode;
+  /** CONFIGURE: the instance_configs revision to apply. */
+  readonly configRevision?: number;
+  /** CONFIGURE: staged (encrypted) credentials to write, by provider. Never the values. */
+  readonly credentials?: readonly { readonly provider: string; readonly stagingId: string }[];
+  /** CONFIGURE: providers whose keys are removed. */
+  readonly remove?: readonly string[];
+}
+
+/** What a CONFIGURE operation applies. `set` holds decrypted keys: keep it in memory only. */
+export interface Configuration {
+  readonly revision: number;
+  readonly config: ManagedModelConfig;
+  /** Environment variable name to key value. */
+  readonly set: Readonly<Record<string, string>>;
+  /** Environment variable names to remove. */
+  readonly remove: readonly string[];
 }
 
 export interface ClaimedOperation {
@@ -74,6 +93,8 @@ export interface OperationStore {
   heartbeat(operationId: string, owner: string, leaseMs: number): Promise<void>;
   setObservedState(operationId: string, owner: string, state: TransitionalState): Promise<void>;
   markInitialized(operationId: string, owner: string): Promise<void>;
+  /** CONFIGURE: the revision and decrypted staged keys. Throws a terminal error if a staged key expired. */
+  loadConfiguration(operation: ClaimedOperation, context: OperationContext): Promise<Configuration>;
   succeed(operationId: string, owner: string, final: FinalState): Promise<void>;
   /** Keeps the operation RUNNING with an expired lease and the last error, so it can be claimed again. */
   releaseForRetry(operationId: string, owner: string, error: ProvisioningError): Promise<void>;
@@ -104,6 +125,10 @@ export interface InstanceRuntime {
   retainData(context: OperationContext): Promise<void>;
   /** Deletes the namespace and waits until it and its volumes are gone. */
   purge(context: OperationContext, heartbeat: Heartbeat): Promise<void>;
+  /** Sets and removes provider keys in the instance's provider Secret. Never logs values. */
+  writeCredentials(context: OperationContext, set: Readonly<Record<string, string>>, remove: readonly string[]): Promise<void>;
+  /** Runs the adapter's config commands in a one-off Job against the stopped instance's volumes. */
+  applyConfig(context: OperationContext, configuration: Configuration, attempt: number, heartbeat: Heartbeat): Promise<void>;
 }
 
 export interface EngineDeps {
@@ -136,6 +161,7 @@ const REQUIRED_DESIRED: Record<OperationType, readonly string[]> = {
   RESTART: ["RUNNING"],
   UPDATE: ["RUNNING", "STOPPED"],
   DELETE: ["DELETED"],
+  CONFIGURE: ["RUNNING", "STOPPED"],
 };
 
 const IN_PROGRESS_STATE: Record<OperationType, TransitionalState> = {
@@ -145,6 +171,7 @@ const IN_PROGRESS_STATE: Record<OperationType, TransitionalState> = {
   RESTART: "RESTARTING",
   UPDATE: "UPDATING",
   DELETE: "DELETING",
+  CONFIGURE: "UPDATING",
 };
 
 function isOperationType(type: string): type is OperationType {
@@ -212,6 +239,14 @@ export async function runOperation(operationId: string, deps: EngineDeps): Promi
           break;
         case "wait-stopped":
           await runtime.waitStopped(context, heartbeat);
+          break;
+        case "credentials": {
+          const configuration = await store.loadConfiguration(operation, context);
+          await runtime.writeCredentials(context, configuration.set, configuration.remove);
+          break;
+        }
+        case "config":
+          await runtime.applyConfig(context, await store.loadConfiguration(operation, context), operation.attemptCount, heartbeat);
           break;
         case "cleanup":
           if (deleteMode === "PURGE") await runtime.purge(context, heartbeat);

@@ -103,7 +103,9 @@ export async function requestCreateInstance(pool: pg.Pool, request: CreateInstan
     await client.query("begin");
     await client.query(
       `insert into runtime_versions (version, image_digest, adapter_version, capabilities_json)
-       values ($1, $2, $3, '{}'::jsonb) on conflict (version) do nothing`,
+       values ($1, $2, $3, '{}'::jsonb)
+       on conflict (version) do update set adapter_version = excluded.adapter_version
+       where runtime_versions.image_digest = excluded.image_digest`,
       [runtime.version, runtime.image, runtime.adapterVersion],
     );
     const { rows: versions } = await client.query(

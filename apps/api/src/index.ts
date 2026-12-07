@@ -7,6 +7,7 @@ import {
   createClusterHealthReader,
   createKubernetesProbe,
 } from "../../../packages/kubernetes/src/health.js";
+import { loadCredentialKey } from "../../../packages/provisioning/src/credentials.js";
 import { createApp } from "./app.js";
 import { loadApiConfig } from "./config.js";
 
@@ -33,6 +34,7 @@ const app = createApp({
   readCluster: createClusterHealthReader(probe),
   rateLimiter: createRedisRateLimiter(redis, process.env.ENTRO_RATE_LIMIT_PREFIX),
   config,
+  credentialKey: loadCredentialKey(),
 });
 
 const server = serve({ fetch: app.fetch, port, hostname: "127.0.0.1" }, (info) => {

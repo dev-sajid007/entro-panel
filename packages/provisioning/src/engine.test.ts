@@ -75,6 +75,15 @@ function fakeStore(initial: Partial<OpRow> = {}, context: Partial<OperationConte
       instance.initializedAt ??= new Date();
       log.push("initialized");
     },
+    async loadConfiguration(operation) {
+      log.push("load-configuration");
+      return {
+        revision: operation.params.configRevision ?? 1,
+        config: { primaryModel: "anthropic/claude-sonnet-4-6", providers: ["anthropic"] },
+        set: { ANTHROPIC_API_KEY: "test-value-not-a-key" },
+        remove: [],
+      };
+    },
     async succeed(_id, owner, final) {
       fence(owner);
       Object.assign(op, { status: "SUCCEEDED", stage: "done", leaseOwner: null, leaseValid: false });
@@ -99,7 +108,9 @@ function fakeStore(initial: Partial<OpRow> = {}, context: Partial<OperationConte
 }
 
 /** Runtime calls, named by what they do on the cluster. */
-type Call = "baseline" | "secret" | "init" | "gateway" | "gateway-stopped" | "health" | "scale-down" | "wait-stopped" | "retain" | "purge";
+type Call =
+  | "baseline" | "secret" | "init" | "gateway" | "gateway-stopped" | "health" | "scale-down" | "wait-stopped" | "retain" | "purge"
+  | "credentials" | "config";
 type Failure = Partial<Record<Call, unknown>>;
 
 function fakeRuntime(fail: Failure = {}, onStage?: (stage: Call) => void) {
@@ -121,6 +132,8 @@ function fakeRuntime(fail: Failure = {}, onStage?: (stage: Call) => void) {
     waitStopped: (_c, hb) => step("wait-stopped", hb),
     retainData: () => step("retain"),
     purge: (_c, hb) => step("purge", hb),
+    writeCredentials: () => step("credentials"),
+    applyConfig: (_c, _configuration, _attempt, hb) => step("config", hb),
   };
   return { runtime, calls };
 }
@@ -322,6 +335,30 @@ describe("lifecycle operations", () => {
       expect(outcome.kind, type).toBe("cancelled");
       expect(calls).toEqual([]);
     }
+  });
+
+  it("configures a running instance with the Gateway stopped, then starts and checks it", async () => {
+    const { outcome, calls, log, instance } = await run("CONFIGURE", { desiredState: "RUNNING" }, { configRevision: 3 });
+    expect(outcome).toEqual({ kind: "succeeded" });
+    expect(calls).toEqual(["scale-down", "wait-stopped", "credentials", "config", "gateway", "health"]);
+    expect(log[0]).toBe("observed:UPDATING");
+    expect(instance.final).toEqual({ observedState: "RUNNING" });
+  });
+
+  it("configures a stopped instance without starting it", async () => {
+    const { calls, instance } = await run("CONFIGURE", { desiredState: "STOPPED" }, { configRevision: 2 });
+    expect(calls).toEqual(["scale-down", "wait-stopped", "credentials", "config", "gateway-stopped"]);
+    expect(instance.final).toEqual({ observedState: "STOPPED" });
+  });
+
+  it("fails a rejected config terminally and resumes a crashed configure at the config stage", async () => {
+    const fake = fakeStore({ type: "CONFIGURE", params: { configRevision: 1 } }, { ...initialized, desiredState: "RUNNING" });
+    const { runtime, calls } = fakeRuntime({ config: new ProvisioningError("CONFIG_REJECTED", "bad model", false) });
+    expect(await runOperation(OP, deps(fake.store, runtime))).toEqual({ kind: "failed", code: "CONFIG_REJECTED" });
+    expect(calls).not.toContain("gateway");
+
+    const resumed = await run("CONFIGURE", { desiredState: "RUNNING" }, { configRevision: 1 }, { status: "RUNNING", stage: "config", attemptCount: 1 });
+    expect(resumed.calls).toEqual(["config", "gateway", "health"]);
   });
 
   it("keeps a slow stop at its stage and releases it for retry", async () => {

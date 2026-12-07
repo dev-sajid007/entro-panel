@@ -124,4 +124,11 @@ M05 adds the instance lifecycle:
 
 `pnpm test:m05` runs the whole lifecycle against the cluster (stop `pnpm dev:worker` first). [The M05 record](docs/m05-instance-lifecycle.md) covers the state rules and test results.
 
-Next is the rest of M05: provider and model configuration with write-only credentials, as described in [the specification](SPEC.md).
+M05 also adds model configuration:
+
+- API keys for approved providers (Anthropic, OpenAI, Google Gemini, OpenRouter, DeepSeek), write-only and never stored in plaintext or written to OpenClaw's config file
+- the default model and a provider allowlist, applied with a short Gateway restart, with config revisions and conflict checks
+
+Set `ENTRO_CREDENTIAL_KEY` (see `.env.example`) for the API and worker before adding keys. `pnpm test:m05:config` runs the flow against the cluster. [The model configuration record](docs/m05-model-configuration.md) covers the key path and the OpenClaw findings.
+
+Next is M06, Gateway access and live logs, as described in [the specification](SPEC.md).

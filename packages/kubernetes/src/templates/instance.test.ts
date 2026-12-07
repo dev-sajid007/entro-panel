@@ -126,10 +126,32 @@ describe("buildInstanceResources", () => {
     expect(container.startupProbe?.httpGet?.path).toBe("/startupz");
     expect(container.readinessProbe?.httpGet?.path).toBe("/readyz");
     expect(container.livenessProbe?.httpGet?.path).toBe("/healthz");
-    expect(container.envFrom).toEqual([{ secretRef: { name: "gateway-credentials" } }]);
+    expect(container.envFrom).toEqual([
+      { secretRef: { name: "gateway-credentials" } },
+      { secretRef: { name: "provider-credentials", optional: true } },
+    ]);
     expect(container.env?.map((e) => e.name)).not.toContain(runtime.tokenEnv);
     // The only 64-hex value anywhere in the non-secret objects is the image digest.
     expect(JSON.stringify(build()).replaceAll(runtime.image, "")).not.toMatch(/[0-9a-f]{64}/);
+  });
+
+  it("builds a config Job that runs each adapter command in order, as hardened as the init Job", () => {
+    const commands = runtime.configCommands({ primaryModel: "deepseek/deepseek-chat", providers: ["deepseek", "anthropic"] });
+    const job = build().configJob("config-r3-a1", commands);
+    const spec = job.spec!.template.spec!;
+    expect(job.metadata?.namespace).toBe(`oc-${ID}`);
+    expect(job.spec?.backoffLimit).toBe(0);
+    expect(spec.restartPolicy).toBe("Never");
+    const steps = [...(spec.initContainers ?? []), ...spec.containers];
+    expect(steps.map((c) => c.command)).toEqual(commands);
+    expect(steps.at(-1)!.name).toBe("config");
+    for (const step of steps) {
+      expect(step.securityContext).toMatchObject({ readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } });
+      // Config Jobs never see credentials: no Secret-backed env at all.
+      expect(step.envFrom).toBeUndefined();
+      expect(JSON.stringify(step.env ?? [])).not.toContain("secretKeyRef");
+    }
+    expect(() => build().configJob("Config R1", commands)).toThrow();
   });
 
   it("exposes the Gateway only as a ClusterIP service", () => {

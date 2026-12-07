@@ -34,6 +34,8 @@ import { initJobResources, type ResourceProfile, validateProfile } from "./profi
 
 export const SERVICE_ACCOUNT = "gateway";
 export const GATEWAY_SECRET = "gateway-credentials";
+/** Provider API keys as env vars (e.g. ANTHROPIC_API_KEY). Written by merge patch; never logged or read back by the API. */
+export const PROVIDER_SECRET = "provider-credentials";
 export const GATEWAY_NAME = "gateway";
 export const INIT_JOB = "init-config";
 export const WORKER_ROLE_BINDING = "entropanel-worker";
@@ -67,6 +69,11 @@ export interface InstanceResources {
   /** Namespace-scoped policy, identity and storage. Safe to apply before any credential exists. */
   readonly baseline: readonly KubernetesObject[];
   readonly initJob: V1Job;
+  /**
+   * One-off Job that runs the adapter's config commands in order against the stopped instance's
+   * volumes: every command but the last as an init container, the last as the main container.
+   */
+  readonly configJob: (name: string, commands: readonly (readonly string[])[]) => V1Job;
   readonly gateway: readonly [V1Deployment, V1Service];
 }
 
@@ -244,6 +251,35 @@ export function buildInstanceResources(input: InstanceInput): InstanceResources 
     },
   };
 
+  const initContainer = initJob.spec!.template.spec!.containers[0]!;
+  const configJob = (name: string, commands: readonly (readonly string[])[]): V1Job => {
+    if (!/^config-[a-z0-9-]{1,40}$/.test(name)) throw new Error("Config Job name is invalid.");
+    if (commands.length === 0) throw new Error("A config Job needs at least one command.");
+    const step = (command: readonly string[], index: number): V1Container => ({
+      ...initContainer,
+      name: index === commands.length - 1 ? "config" : `step-${index + 1}`,
+      command: [...command],
+    });
+    return {
+      apiVersion: "batch/v1",
+      kind: "Job",
+      metadata: meta(name, "config"),
+      spec: {
+        // Config errors are deterministic; a retry of the operation runs a fresh Job.
+        backoffLimit: 0,
+        activeDeadlineSeconds: 600,
+        ttlSecondsAfterFinished: 3600,
+        template: {
+          metadata: { labels: labels("config") },
+          spec: podSpec(step(commands.at(-1)!, commands.length - 1), {
+            restartPolicy: "Never",
+            initContainers: commands.slice(0, -1).map(step),
+          }),
+        },
+      },
+    };
+  };
+
   const probe = (path: string, periodSeconds: number, failureThreshold: number) => ({
     httpGet: { path, port: "gateway" },
     periodSeconds,
@@ -269,7 +305,8 @@ export function buildInstanceResources(input: InstanceInput): InstanceResources 
             args: [...runtime.gatewayCommand],
             ports: [{ name: "gateway", containerPort: runtime.gatewayPort }],
             env,
-            envFrom: [{ secretRef: { name: GATEWAY_SECRET } }],
+            // Provider keys are optional: an instance without any still starts.
+            envFrom: [{ secretRef: { name: GATEWAY_SECRET } }, { secretRef: { name: PROVIDER_SECRET, optional: true } }],
             securityContext: containerSecurity,
             resources: {
               requests: { cpu: millis(gw.cpuRequest), memory: mebibytes(gw.memRequest) },
@@ -297,7 +334,7 @@ export function buildInstanceResources(input: InstanceInput): InstanceResources 
     },
   };
 
-  return { namespaceName: ns, namespace, baseline, initJob, gateway: [deployment, service] };
+  return { namespaceName: ns, namespace, baseline, initJob, configJob, gateway: [deployment, service] };
 }
 
 /** The instance Secret. Built separately so the token never travels with the other objects. */

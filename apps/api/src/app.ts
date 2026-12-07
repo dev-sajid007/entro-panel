@@ -11,6 +11,7 @@ import type { ClusterHealth } from "../../../packages/shared/src/cluster.js";
 import { sessionCookieName, type ApiConfig } from "./config.js";
 import { apiError } from "./http.js";
 import { registerAuthRoutes } from "./routes/auth.js";
+import type { CredentialKey } from "../../../packages/provisioning/src/credentials.js";
 import { registerResourceRoutes } from "./routes/resources.js";
 import { createInventory } from "./services/inventory.js";
 
@@ -19,6 +20,8 @@ export interface AppDeps {
   readonly readCluster: () => Promise<ClusterHealth>;
   readonly rateLimiter: RateLimiter;
   readonly config: ApiConfig;
+  /** Encrypts provider keys for the worker hand-off; without it, credential writes answer 503. */
+  readonly credentialKey?: CredentialKey | undefined;
   /** Remote address of the request. Defaults to the TCP peer; proxy headers are never trusted. */
   readonly clientIp?: (context: Context) => string | undefined;
   readonly log?: (event: Record<string, unknown>) => void;
@@ -104,7 +107,7 @@ export function createApp(deps: AppDeps) {
 
   app.get("/api/v1/health", (c) => c.json({ data: { status: "ok" } }));
   registerAuthRoutes(app, { auth, rateLimiter: deps.rateLimiter, config: deps.config, cookieName, log });
-  registerResourceRoutes(app, { pool: deps.pool, inventory, auth, readCluster: deps.readCluster });
+  registerResourceRoutes(app, { pool: deps.pool, inventory, auth, readCluster: deps.readCluster, credentialKey: deps.credentialKey });
 
   app.notFound((c) => apiError(c, 404, "NOT_FOUND", "Not found."));
   app.onError((error, c) => {

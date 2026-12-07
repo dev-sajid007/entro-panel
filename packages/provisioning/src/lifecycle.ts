@@ -34,7 +34,7 @@ export interface LifecycleResult {
   readonly replayed: boolean;
 }
 
-const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{8,128}$/;
+export const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{8,128}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const OPERATION_TYPE: Record<LifecycleAction["kind"], OperationType> = {
@@ -45,7 +45,7 @@ const OPERATION_TYPE: Record<LifecycleAction["kind"], OperationType> = {
   delete: "DELETE",
 };
 
-interface InstanceRow {
+export interface InstanceRow {
   id: string;
   name: string;
   desired_state: "RUNNING" | "STOPPED" | "DELETED";
@@ -64,16 +64,16 @@ interface InstanceRow {
   capture_storage_gib: number;
 }
 
-function hashOf(parts: unknown[]): string {
+export function hashOf(parts: unknown[]): string {
   return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 
-function isUniqueViolation(error: unknown, constraint: string): boolean {
+export function isUniqueViolation(error: unknown, constraint: string): boolean {
   const e = error as { code?: string; constraint?: string };
   return e?.code === "23505" && e.constraint === constraint;
 }
 
-async function inTransaction<T>(pool: pg.Pool, work: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+export async function inTransaction<T>(pool: pg.Pool, work: (client: pg.PoolClient) => Promise<T>): Promise<T> {
   const client = await pool.connect();
   try {
     await client.query("begin");
@@ -89,7 +89,7 @@ async function inTransaction<T>(pool: pg.Pool, work: (client: pg.PoolClient) => 
 }
 
 /** Same actor, type and key: the same request returns its original operation; a different one conflicts. */
-async function replay(db: pg.Pool | pg.PoolClient, actorId: string, type: OperationType, key: string, hash: string) {
+export async function replay(db: pg.Pool | pg.PoolClient, actorId: string, type: OperationType, key: string, hash: string) {
   const { rows } = await db.query<{ id: string; instance_id: string; request_hash: string }>(
     "select id, instance_id, request_hash from operations where actor_id = $1 and type = $2 and idempotency_key = $3",
     [actorId, type, key],
@@ -100,7 +100,7 @@ async function replay(db: pg.Pool | pg.PoolClient, actorId: string, type: Operat
   return { instanceId: row.instance_id, operationId: row.id, replayed: true } satisfies LifecycleResult;
 }
 
-async function lockInstance(client: pg.PoolClient, instanceId: string, organizationId: string): Promise<InstanceRow> {
+export async function lockInstance(client: pg.PoolClient, instanceId: string, organizationId: string): Promise<InstanceRow> {
   if (!UUID.test(instanceId)) throw new InstanceNotFoundError();
   const { rows } = await client.query<InstanceRow>(
     `select i.id, i.name, i.desired_state, i.observed_state, i.generation,
@@ -118,7 +118,7 @@ async function lockInstance(client: pg.PoolClient, instanceId: string, organizat
   return rows[0];
 }
 
-async function ensureNoActiveOperation(client: pg.PoolClient, instanceId: string) {
+export async function ensureNoActiveOperation(client: pg.PoolClient, instanceId: string) {
   const { rows } = await client.query("select 1 from operations where instance_id = $1 and status in ('QUEUED', 'RUNNING')", [instanceId]);
   if (rows.length) throw new OperationInProgressError();
 }
@@ -187,7 +187,7 @@ function resizedProfile(instance: InstanceRow, profileName: string): ResourcePro
   return profile;
 }
 
-async function enqueueOperation(
+export async function enqueueOperation(
   client: pg.PoolClient,
   input: {
     instanceId: string;

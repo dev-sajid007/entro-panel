@@ -2,6 +2,7 @@
  * API tests against a throwaway PostgreSQL database (created, migrated and dropped per run).
  * They need DATABASE_URL, which `pnpm test` reads from .env; skipped when it is not set.
  */
+import { randomBytes } from "node:crypto";
 import type pg from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createMemoryRateLimiter, type RateLimiter } from "../../../packages/auth/src/rate-limit.js";
@@ -9,6 +10,10 @@ import { createAuthStore, DEFAULT_SESSION_POLICY, SetupAlreadyCompleteError } fr
 import { createTestDatabase } from "../../../packages/database/src/testing.js";
 import { createClusterHealthReader } from "../../../packages/kubernetes/src/health.js";
 import type { ClusterHealth } from "../../../packages/shared/src/cluster.js";
+import { openclaw_2026_10_34 } from "../../../packages/openclaw-sdk/src/catalog.js";
+import { resourceProfiles } from "../../../packages/kubernetes/src/templates/profiles.js";
+import { loadCredentialKey } from "../../../packages/provisioning/src/credentials.js";
+import { createPostgresStore } from "../../../packages/provisioning/src/postgres-store.js";
 import { createApp } from "./app.js";
 import type { ApiConfig } from "./config.js";
 
@@ -16,6 +21,7 @@ const ORIGIN = "http://127.0.0.1:5173";
 const EMAIL = "admin@example.test";
 const PASSWORD = "test-only password 1";
 const NEW_PASSWORD = "a brand new password";
+const credentialKey = loadCredentialKey({ ENTRO_CREDENTIAL_KEY: randomBytes(32).toString("base64") })!;
 const config: ApiConfig = { allowedOrigins: [ORIGIN], secureCookies: false, session: DEFAULT_SESSION_POLICY };
 
 interface Session {
@@ -39,6 +45,7 @@ describe.skipIf(!process.env.DATABASE_URL)("EntroPanel API", () => {
       config,
       clientIp: () => "203.0.113.7",
       log: () => undefined,
+      credentialKey,
       ...overrides,
     });
   }
@@ -556,6 +563,216 @@ describe.skipIf(!process.env.DATABASE_URL)("EntroPanel API", () => {
       const { rows } = await pool.query<{ id: string }>("select id from operations where instance_id = $1", [id]);
       expect((await call("POST", `/api/v1/operations/${rows[0]!.id}/retry`, { session: admin, headers: nextKey() })).status).toBe(404);
       expect((await action("not-a-uuid", "stop")).status).toBe(404);
+    });
+  });
+
+  describe("model configuration", () => {
+    type Accepted = { data: { instanceId: string; operationId: string; replayed: boolean } };
+    type ConfigView = {
+      data: {
+        revision: number;
+        status: string;
+        primaryModel: string | null;
+        providers: { id: string; credential: null | { version: number; applied: boolean; removing: boolean } }[];
+      };
+    };
+    // Test-only fake keys, generated per run. Each must never show up anywhere but the staged ciphertext.
+    const ANTHROPIC = `sk-ant-test-${randomBytes(12).toString("hex")}`;
+    const OPENAI = `sk-test-${randomBytes(12).toString("hex")}`;
+    let instanceId = "";
+    let key = 0;
+    const nextKey = () => ({ "Idempotency-Key": `config-key-${++key}` });
+    const store = () => createPostgresStore(pool, { credentialKey });
+
+    beforeEach(async () => {
+      admin = await sessionFrom(await login());
+    });
+
+    const view = (id = instanceId) => json<ConfigView>(call("GET", `/api/v1/instances/${id}/config`, { session: admin }));
+    const patch = (body: unknown, headers = nextKey()) => call("PATCH", `/api/v1/instances/${instanceId}/config`, { session: admin, body, headers });
+
+    /** Runs the worker's bookkeeping for an operation without a cluster: claim, then succeed or fail. */
+    async function finish(operationId: string, outcome: "succeed" | "fail" = "succeed") {
+      const s = store();
+      const claimed = await s.claim(operationId, "test-worker", 60_000);
+      if (!claimed) throw new Error("operation was not claimable");
+      if (outcome === "succeed") await s.succeed(operationId, "test-worker", { observedState: "RUNNING" });
+      else await s.fail(operationId, "test-worker", { code: "CONFIG_REJECTED", summary: "rejected", retryable: false } as never);
+      return claimed;
+    }
+
+    async function leaks(secret: string) {
+      const { rows } = await pool.query<{ n: number }>(
+        `select (select count(*) from operations where params_json::text like $1 or request_hash like $1)
+              + (select count(*) from audit_logs where metadata_json::text like $1)
+              + (select count(*) from outbox_events where payload_json::text like $1)
+              + (select count(*) from instance_configs where desired_config_json::text like $1)
+              + (select count(*) from instance_secrets where secret_ref like $1)
+              + (select count(*) from credential_staging where position(convert_to($2, 'UTF8') in coalesce(encrypted_payload, ''::bytea)) > 0) as n`,
+        [`%${secret}%`, secret],
+      );
+      return Number(rows[0]!.n);
+    }
+
+    it("shows every approved provider and no config before the first change", async () => {
+      const created = await json<Accepted>(call("POST", "/api/v1/instances", { session: admin, body: { name: "Config One", profile: "small" }, headers: nextKey() }));
+      instanceId = created.data.instanceId;
+      const initial = await view();
+      expect(initial.data).toMatchObject({ revision: 0, status: "NONE", primaryModel: null });
+      expect(initial.data.providers.map((p) => p.id).sort()).toEqual(["anthropic", "deepseek", "google", "openai", "openrouter"]);
+      expect(initial.data.providers.every((p) => p.credential === null)).toBe(true);
+      expect((await call("GET", "/api/v1/instances/00000000-0000-4000-8000-000000000000/config", { session: admin })).status).toBe(404);
+
+      // Configuration needs an initialized instance.
+      const early = await patch({ expectedRevision: 0, primaryModel: "anthropic/claude-sonnet-4-6", credentials: { anthropic: ANTHROPIC } });
+      expect(await early.json()).toMatchObject({ error: { code: "INVALID_STATE" } });
+      await finish(created.data.operationId);
+      await pool.query("update instances set initialized_at = now() where id = $1", [instanceId]);
+    });
+
+    it("accepts a key write-only, stages it encrypted and keeps it out of every table and response", async () => {
+      const headers = nextKey();
+      const body = { expectedRevision: 0, primaryModel: "anthropic/claude-sonnet-4-6", credentials: { anthropic: ANTHROPIC } };
+      const response = await patch(body, headers);
+      expect(response.status).toBe(202);
+      const text = await response.text();
+      expect(text).not.toContain(ANTHROPIC);
+      const accepted = (JSON.parse(text) as Accepted).data;
+      expect((await json<Accepted>(patch(body, headers))).data).toEqual({ ...accepted, replayed: true });
+
+      const current = await view();
+      expect(JSON.stringify(current)).not.toContain(ANTHROPIC);
+      expect(current.data).toMatchObject({ revision: 1, status: "PENDING", primaryModel: "anthropic/claude-sonnet-4-6" });
+      expect(current.data.providers.find((p) => p.id === "anthropic")!.credential).toMatchObject({ version: 1, applied: false });
+      expect(await leaks(ANTHROPIC)).toBe(0);
+
+      const { rows } = await pool.query("select type, params_json from operations where id = $1", [accepted.operationId]);
+      expect(rows[0].type).toBe("CONFIGURE");
+      expect(rows[0].params_json).toMatchObject({ configRevision: 1, remove: [], credentials: [{ provider: "anthropic", stagingId: expect.any(String) }] });
+      const secretRow = await pool.query("select secret_ref from instance_secrets where instance_id = $1", [instanceId]);
+      expect(secretRow.rows[0].secret_ref).toBe("provider-credentials#ANTHROPIC_API_KEY");
+
+      // A second change waits for the first; a stale revision is a conflict.
+      expect(await (await patch({ expectedRevision: 1, primaryModel: "anthropic/claude-opus-4-6" })).json()).toMatchObject({
+        error: { code: "OPERATION_IN_PROGRESS" },
+      });
+
+      // The worker decrypts exactly what was sent, bound to its instance and provider.
+      const claimed = await finish(accepted.operationId);
+      expect(claimed.params.credentials).toHaveLength(1);
+      const { rows: staged } = await pool.query("select encrypted_payload from credential_staging where instance_id = $1", [instanceId]);
+      expect(staged[0].encrypted_payload).toBeNull();
+      const applied = await view();
+      expect(applied.data).toMatchObject({ revision: 1, status: "APPLIED" });
+      expect(applied.data.providers.find((p) => p.id === "anthropic")!.credential).toMatchObject({ version: 1, applied: true });
+      expect((await patch({ expectedRevision: 0, primaryModel: "anthropic/claude-opus-4-6" })).status).toBe(409);
+    });
+
+    it("decrypts staged keys for the worker and refuses expired or foreign ones", async () => {
+      const response = await call("PUT", `/api/v1/instances/${instanceId}/secrets/openai`, {
+        session: admin,
+        body: { value: OPENAI, expectedRevision: 1 },
+        headers: nextKey(),
+      });
+      expect(response.status).toBe(202);
+      const { operationId } = (await json<Accepted>(response)).data;
+      const s = store();
+      const claimed = (await s.claim(operationId, "test-worker", 60_000))!;
+      const context = { instanceId, desiredState: "RUNNING", generation: 1, initializedAt: new Date(), runtime: openclaw_2026_10_34, profile: resourceProfiles.small };
+      const configuration = await s.loadConfiguration(claimed, context);
+      expect(configuration.config).toEqual({ primaryModel: "anthropic/claude-sonnet-4-6", providers: ["anthropic", "openai"] });
+      expect(configuration.set).toEqual({ OPENAI_API_KEY: OPENAI });
+
+      await expect(createPostgresStore(pool).loadConfiguration(claimed, context)).rejects.toMatchObject({ code: "CREDENTIAL_KEY_MISSING" });
+      const otherKey = loadCredentialKey({ ENTRO_CREDENTIAL_KEY: randomBytes(32).toString("base64") })!;
+      await expect(createPostgresStore(pool, { credentialKey: otherKey }).loadConfiguration(claimed, context)).rejects.toMatchObject({
+        code: "CREDENTIAL_UNREADABLE",
+      });
+      await pool.query("update credential_staging set expires_at = now() - interval '1 second' where operation_id = $1", [operationId]);
+      await expect(s.loadConfiguration(claimed, context)).rejects.toMatchObject({ code: "CREDENTIAL_EXPIRED" });
+      await pool.query("update credential_staging set expires_at = now() + interval '1 hour' where operation_id = $1", [operationId]);
+
+      // Failure keeps the staged key so the operation can be retried; the retry decrypts it again.
+      await s.fail(operationId, "test-worker", { code: "CONFIG_REJECTED", summary: "rejected", retryable: false } as never);
+      expect((await view()).data).toMatchObject({ revision: 2, status: "FAILED" });
+      const retry = await call("POST", `/api/v1/operations/${operationId}/retry`, { session: admin, headers: nextKey() });
+      expect(retry.status).toBe(202);
+      const retried = (await json<Accepted>(retry)).data;
+      const reclaimed = (await s.claim(retried.operationId, "test-worker", 60_000))!;
+      expect((await s.loadConfiguration(reclaimed, context)).set).toEqual({ OPENAI_API_KEY: OPENAI });
+      await s.succeed(retried.operationId, "test-worker", { observedState: "RUNNING" });
+      expect((await view()).data).toMatchObject({ revision: 2, status: "APPLIED" });
+      expect(await leaks(OPENAI)).toBe(0);
+    });
+
+    it("validates models, providers and keys, rotates and removes keys", async () => {
+      for (const [body, code] of [
+        [{ expectedRevision: 2, primaryModel: "google/gemini-2.5-pro" }, "INVALID_REQUEST"],
+        [{ expectedRevision: 2, primaryModel: "deepseek/deepseek-v9", credentials: { deepseek: "sk-deepseek-test-1" } }, "INVALID_REQUEST"],
+        [{ expectedRevision: 2, primaryModel: "anthropic/--help" }, "INVALID_REQUEST"],
+        [{ expectedRevision: 2, primaryModel: "nobody/model" }, "INVALID_REQUEST"],
+        [{ expectedRevision: 2, credentials: { mistral: "sk-mistral-test-1" } }, "INVALID_REQUEST"],
+        [{ expectedRevision: 2, credentials: { openai: "has a space in it" } }, "INVALID_REQUEST"],
+        [{ expectedRevision: 2, removeCredentials: ["anthropic"] }, "INVALID_REQUEST"],
+        [{ expectedRevision: 2, removeCredentials: ["google"] }, "INVALID_REQUEST"],
+        [{ expectedRevision: 2, primaryModel: "anthropic/claude-sonnet-4-6" }, "INVALID_STATE"],
+        [{ expectedRevision: 2, baseUrl: "http://169.254.169.254/" }, "INVALID_REQUEST"],
+        [{ expectedRevision: 1, primaryModel: "openai/gpt-6-astra" }, "CONFIG_CONFLICT"],
+      ] as const) {
+        const response = await patch(body);
+        expect(await response.json(), JSON.stringify(body)).toMatchObject({ error: { code } });
+      }
+
+      const rotated = `sk-ant-test-${randomBytes(12).toString("hex")}`;
+      const rotate = await call("PUT", `/api/v1/instances/${instanceId}/secrets/anthropic`, {
+        session: admin,
+        body: { value: rotated, expectedRevision: 2 },
+        headers: nextKey(),
+      });
+      await finish((await json<Accepted>(rotate)).data.operationId);
+      expect((await view()).data.providers.find((p) => p.id === "anthropic")!.credential).toMatchObject({ version: 2, applied: true });
+
+      const switched = await patch({ expectedRevision: 3, primaryModel: "deepseek/deepseek-chat", credentials: { deepseek: "sk-deepseek-test-1" } });
+      await finish((await json<Accepted>(switched)).data.operationId);
+      const remove = await call("DELETE", `/api/v1/instances/${instanceId}/secrets/anthropic`, { session: admin, body: { expectedRevision: 4 }, headers: nextKey() });
+      expect(remove.status).toBe(202);
+      expect((await view()).data.providers.find((p) => p.id === "anthropic")!.credential).toMatchObject({ removing: true });
+      await finish((await json<Accepted>(remove)).data.operationId);
+      const final = await view();
+      expect(final.data).toMatchObject({ revision: 5, status: "APPLIED", primaryModel: "deepseek/deepseek-chat" });
+      expect(final.data.providers.find((p) => p.id === "anthropic")!.credential).toBeNull();
+      const { rows } = await pool.query("select desired_config_json from instance_configs where instance_id = $1 and revision = 5", [instanceId]);
+      expect(rows[0].desired_config_json).toEqual({ primaryModel: "deepseek/deepseek-chat", providers: ["deepseek", "openai"] });
+      expect(await leaks(rotated)).toBe(0);
+
+      const audit = await pool.query<{ outcome: string; metadata_json: Record<string, unknown> }>(
+        "select outcome, metadata_json from audit_logs where action = 'instance.configure' and target_id = $1 order by created_at",
+        [instanceId],
+      );
+      expect(audit.rows.filter((r) => r.outcome === "SUCCESS")).toHaveLength(5);
+      expect(audit.rows).toContainEqual(expect.objectContaining({ outcome: "SUCCESS", metadata_json: expect.objectContaining({ credentialsSet: ["anthropic"] }) }));
+      expect(audit.rows.some((r) => r.outcome === "DENIED")).toBe(true);
+    });
+
+    it("refuses keys when the server has no credential key, and hides other organizations' config", async () => {
+      const keyless = build({ credentialKey: undefined });
+      const refused = await call(
+        "PUT",
+        `/api/v1/instances/${instanceId}/secrets/google`,
+        { session: admin, body: { value: "AIza-test-value-1", expectedRevision: 5 }, headers: nextKey() },
+        keyless,
+      );
+      expect(refused.status).toBe(503);
+      expect(await refused.json()).toMatchObject({ error: { code: "CREDENTIALS_UNAVAILABLE" } });
+
+      await pool.query("insert into organizations (id, name, slug) values ('00000000-0000-4000-8000-000000000004', 'Fourth', 'fourth') on conflict do nothing");
+      await pool.query("update instances set organization_id = '00000000-0000-4000-8000-000000000004' where id = $1", [instanceId]);
+      try {
+        expect((await call("GET", `/api/v1/instances/${instanceId}/config`, { session: admin })).status).toBe(404);
+        expect((await patch({ expectedRevision: 5, primaryModel: "openai/gpt-6-astra" })).status).toBe(404);
+      } finally {
+        await pool.query("update instances set organization_id = '00000000-0000-4000-8000-000000000001' where id = $1", [instanceId]);
+      }
     });
   });
 
