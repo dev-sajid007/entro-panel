@@ -4,6 +4,8 @@
 # create one kind of RoleBinding. It has no cluster-wide access to Secrets, Pods or workloads.
 # Namespace scope: inside each instance namespace it binds itself to entropanel-instance-manager,
 # which covers only the object kinds an instance uses. No pods/exec, no bare Pod creation.
+# It also binds the API's read-only identity (entropanel-readonly) to entropanel-instance-observer in
+# each instance namespace, so the API can read pod status, logs and events there and nowhere else.
 # Admission policies below limit the namespaces and bindings it can create to the managed pattern.
 apiVersion: v1
 kind: Namespace
@@ -36,7 +38,7 @@ rules:
   - apiGroups: [rbac.authorization.k8s.io]
     resources: [clusterroles]
     verbs: [bind]
-    resourceNames: [entropanel-instance-manager]
+    resourceNames: [entropanel-instance-manager, entropanel-instance-observer]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -72,6 +74,20 @@ rules:
   - apiGroups: [batch]
     resources: [jobs]
     verbs: [get, list, watch, create, patch, update, delete]
+---
+# Read-only view of one instance for the EntroPanel API, bound per instance namespace only.
+# No Secrets, no pods/exec or attach, no writes.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: entropanel-instance-observer
+rules:
+  - apiGroups: [""]
+    resources: [pods, pods/log, events]
+    verbs: [get, list]
+  - apiGroups: [metrics.k8s.io]
+    resources: [pods]
+    verbs: [get, list]
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -143,14 +159,17 @@ spec:
   validations:
     - expression: request.namespace.matches("^oc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
       message: The worker may only create RoleBindings in instance namespaces.
-    - expression: object.roleRef.kind == "ClusterRole" && object.roleRef.name == "entropanel-instance-manager"
-      message: The worker may only bind entropanel-instance-manager.
+    - expression: >-
+        object.roleRef.kind == "ClusterRole" && object.roleRef.apiGroup == "rbac.authorization.k8s.io" &&
+        object.roleRef.name in ["entropanel-instance-manager", "entropanel-instance-observer"] &&
+        object.metadata.name == (object.roleRef.name == "entropanel-instance-manager" ? "entropanel-worker" : "entropanel-observer")
+      message: The worker may only create the entropanel-worker and entropanel-observer bindings.
     - expression: >-
         has(object.subjects) && size(object.subjects) == 1 &&
         object.subjects[0].kind == "ServiceAccount" &&
-        object.subjects[0].name == "entropanel-worker" &&
-        object.subjects[0].namespace == "entropanel-system"
-      message: The worker may only bind itself.
+        object.subjects[0].namespace == "entropanel-system" &&
+        object.subjects[0].name == (object.roleRef.name == "entropanel-instance-manager" ? "entropanel-worker" : "entropanel-readonly")
+      message: The worker may bind the manager role only to itself, and the observer role only to the API identity.
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

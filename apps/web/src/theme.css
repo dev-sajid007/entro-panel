@@ -203,3 +203,25 @@ body {
 .provider-status { color: var(--color-muted-foreground); font-size: 13px; }
 .provider-actions, .provider-input { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .provider-input input { min-width: min(320px, 100%); }
+
+/* Live status and logs */
+.observe { display: grid; gap: 14px; }
+.subheading { font-size: 15px; font-weight: 700; margin-top: 8px; }
+.event-list { list-style: none; display: grid; }
+.event-list li { padding: 10px 0; border-top: 1px solid var(--color-border); }
+.event-list li:first-child { border-top: 0; }
+.event-list p { font-size: 14px; margin-top: 4px; overflow-wrap: anywhere; }
+.event-list code { font-size: 12.5px; }
+.log-controls { display: flex; flex-wrap: wrap; gap: 12px 16px; align-items: flex-end; }
+.log-controls .field { min-width: 180px; }
+.log-controls .field select { width: 100%; }
+.check { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; font-size: 14px; }
+.check input { width: 18px; height: 18px; accent-color: var(--color-primary); }
+.log-actions { justify-content: flex-start; }
+.log-view {
+  height: min(480px, 60vh); overflow: auto; margin: 0; padding: 12px 14px; border-radius: 7px;
+  background: #121212; color: #ececec; font: 12.5px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.log-view .muted { color: #b5b5b5; }
+.log-time { color: #9fb7c9; }

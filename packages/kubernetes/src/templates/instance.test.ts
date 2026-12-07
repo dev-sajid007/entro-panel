@@ -13,9 +13,12 @@ import {
   buildGatewaySecret,
   buildInstanceResources,
   buildHealthCheckJob,
+  buildObserverRoleBinding,
   buildWorkerRoleBinding,
   generateGatewayToken,
   INSTANCE_MANAGER_ROLE,
+  INSTANCE_OBSERVER_ROLE,
+  OBSERVER_ROLE_BINDING,
 } from "./instance.js";
 import { instanceIdFromNamespace, instanceNamespace, isManagedBy } from "./labels.js";
 import { resourceProfiles, type ResourceProfile } from "./profiles.js";
@@ -271,6 +274,15 @@ describe("credentials and worker binding", () => {
     expect(binding.metadata?.namespace).toBe(`oc-${ID}`);
     expect(binding.roleRef).toEqual({ apiGroup: "rbac.authorization.k8s.io", kind: "ClusterRole", name: INSTANCE_MANAGER_ROLE });
     expect(binding.subjects).toEqual([{ kind: "ServiceAccount", name: "entropanel-worker", namespace: "entropanel-system" }]);
+  });
+
+  it("binds the API's read-only identity to the observer role in the instance namespace only", () => {
+    const binding = buildObserverRoleBinding(ID, { serviceAccount: "entropanel-readonly", namespace: "entropanel-system" });
+    expect(binding.kind).toBe("RoleBinding");
+    expect(binding.metadata).toMatchObject({ name: OBSERVER_ROLE_BINDING, namespace: `oc-${ID}` });
+    expect(isManagedBy(binding.metadata?.labels, ID)).toBe(true);
+    expect(binding.roleRef).toEqual({ apiGroup: "rbac.authorization.k8s.io", kind: "ClusterRole", name: INSTANCE_OBSERVER_ROLE });
+    expect(binding.subjects).toEqual([{ kind: "ServiceAccount", name: "entropanel-readonly", namespace: "entropanel-system" }]);
   });
 
   it("keeps the init command free of credentials", () => {

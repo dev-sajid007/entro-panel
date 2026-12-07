@@ -12,6 +12,8 @@ import { sessionCookieName, type ApiConfig } from "./config.js";
 import { apiError } from "./http.js";
 import { registerAuthRoutes } from "./routes/auth.js";
 import type { CredentialKey } from "../../../packages/provisioning/src/credentials.js";
+import type { InstanceObserver } from "../../../packages/kubernetes/src/observer.js";
+import { registerObserveRoutes, type ObserveLimits } from "./routes/observe.js";
 import { registerResourceRoutes } from "./routes/resources.js";
 import { createInventory } from "./services/inventory.js";
 
@@ -22,6 +24,9 @@ export interface AppDeps {
   readonly config: ApiConfig;
   /** Encrypts provider keys for the worker hand-off; without it, credential writes answer 503. */
   readonly credentialKey?: CredentialKey | undefined;
+  /** Reads instance pods, events, metrics and logs; without it those routes report the cluster as unconfigured. */
+  readonly observer?: InstanceObserver | undefined;
+  readonly observeLimits?: Partial<ObserveLimits>;
   /** Remote address of the request. Defaults to the TCP peer; proxy headers are never trusted. */
   readonly clientIp?: (context: Context) => string | undefined;
   readonly log?: (event: Record<string, unknown>) => void;
@@ -108,6 +113,7 @@ export function createApp(deps: AppDeps) {
   app.get("/api/v1/health", (c) => c.json({ data: { status: "ok" } }));
   registerAuthRoutes(app, { auth, rateLimiter: deps.rateLimiter, config: deps.config, cookieName, log });
   registerResourceRoutes(app, { pool: deps.pool, inventory, auth, readCluster: deps.readCluster, credentialKey: deps.credentialKey });
+  registerObserveRoutes(app, { inventory, auth, rateLimiter: deps.rateLimiter, observer: deps.observer, limits: deps.observeLimits });
 
   app.notFound((c) => apiError(c, 404, "NOT_FOUND", "Not found."));
   app.onError((error, c) => {

@@ -7,6 +7,7 @@ import {
   createClusterHealthReader,
   createKubernetesProbe,
 } from "../../../packages/kubernetes/src/health.js";
+import { loadInstanceObserver } from "../../../packages/kubernetes/src/observer.js";
 import { loadCredentialKey } from "../../../packages/provisioning/src/credentials.js";
 import { createApp } from "./app.js";
 import { loadApiConfig } from "./config.js";
@@ -29,12 +30,14 @@ const { pool } = connectDatabase(databaseUrl);
 const redis = new Redis(redisUrl, { maxRetriesPerRequest: 1, enableOfflineQueue: false });
 redis.on("error", () => undefined);
 const probe = configPath ? createKubernetesProbe(configPath) : undefined;
+const observer = configPath ? loadInstanceObserver(configPath) : undefined;
 const app = createApp({
   pool,
   readCluster: createClusterHealthReader(probe),
   rateLimiter: createRedisRateLimiter(redis, process.env.ENTRO_RATE_LIMIT_PREFIX),
   config,
   credentialKey: loadCredentialKey(),
+  observer,
 });
 
 const server = serve({ fetch: app.fetch, port, hostname: "127.0.0.1" }, (info) => {

@@ -23,6 +23,8 @@ export interface WorkerServiceConfig {
   readonly kubeConfig: KubeConfig;
   readonly storageClassName: string;
   readonly identity: WorkerIdentity;
+  /** The API's read-only identity; the worker binds it to the observer role in each instance namespace. */
+  readonly observer?: WorkerIdentity;
   readonly leaseMs?: number;
   readonly dispatchIntervalMs?: number;
   readonly recoveryIntervalMs?: number;
@@ -71,7 +73,7 @@ export async function startWorkerService(config: WorkerServiceConfig): Promise<W
     );
   }
 
-  const provisioner = createInstanceProvisioner(config.kubeConfig, { worker: config.identity });
+  const provisioner = createInstanceProvisioner(config.kubeConfig, { worker: config.identity, observer: config.observer });
   const deps = {
     store: createPostgresStore(config.pool, { credentialKey: config.credentialKey }),
     runtime: createKubernetesRuntime({

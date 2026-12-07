@@ -24,7 +24,7 @@ The code works once and expires after 30 minutes. Nobody can sign up. Once the a
 
 ### Connect Kubernetes
 
-Set `ENTRO_KUBECONFIG` in `.env` to the absolute path of an operator-managed kubeconfig with permission to read the Kubernetes `/version` endpoint. Quote the value if the path contains spaces. Restart the API after changing its configuration. Use a scoped credential with TLS verification enabled. Kubeconfig executable credential helpers are disabled.
+Set `ENTRO_KUBECONFIG` in `.env` to the absolute path of an operator-managed kubeconfig for the API. It needs permission to read the Kubernetes `/version` endpoint, plus read access to pods, pod logs, events and pod metrics in instance namespaces, which the worker grants per namespace (see M06). Quote the value if the path contains spaces. Restart the API after changing its configuration. Use a scoped credential with TLS verification enabled. Kubeconfig executable credential helpers are disabled.
 
 The health endpoint reports the API server's reachability and version. Workload readiness, resource capacity, and node health require separate checks. Keep the development dashboard on loopback: it uses plain-HTTP cookies until `NODE_ENV=production`.
 
@@ -38,7 +38,7 @@ infra/dev-k3s/cluster.sh kubectl get pods -A
 infra/dev-k3s/cluster.sh down            # delete the cluster and all its data
 ```
 
-`up` writes two kubeconfigs. The admin one is for the operator. `entropanel-readonly` is a ServiceAccount that can only `GET /version`, and its token expires after 7 days. Point `ENTRO_KUBECONFIG` at `entropanel-readonly`, and re-run `up` to renew the token.
+`up` writes two kubeconfigs. The admin one is for the operator. `entropanel-readonly` is the API's ServiceAccount. Cluster-wide it can only `GET /version`; inside each instance namespace the worker binds it to a read-only role for pods, pod logs, events and pod metrics. Its token expires after 7 days. Point `ENTRO_KUBECONFIG` at `entropanel-readonly`, and re-run `up` to renew the token.
 
 `up` also changes the cluster's `local-path` storage so new volumes are owned by UID 1000 with mode 0700, because OpenClaw rejects group- or world-writable state directories.
 
@@ -72,7 +72,7 @@ pnpm test:e2e
 
 `pnpm test` needs the local PostgreSQL: the API tests create, migrate and drop their own throwaway database. The API tests skip when `DATABASE_URL` is unset.
 
-The Playwright suite starts its own API on port 3101 and web server on port 5174. Its database, `entropanel_e2e`, is recreated on every run, so it never touches development data and can run alongside `pnpm dev`. It covers first-admin setup, sign-in, session expiry, sign-out, instance creation and lifecycle actions, and cluster status. Migrations are in `packages/database/migrations`.
+The Playwright suite starts its own API on port 3101 and web server on port 5174. Its database, `entropanel_e2e`, is recreated on every run, so it never touches development data and can run alongside `pnpm dev`. It covers first-admin setup, sign-in, session expiry, sign-out, instance creation and lifecycle actions, model configuration, live status and logs, and cluster status. Migrations are in `packages/database/migrations`.
 
 ## Milestone status
 
@@ -131,4 +131,12 @@ M05 also adds model configuration:
 
 Set `ENTRO_CREDENTIAL_KEY` (see `.env.example`) for the API and worker before adding keys. `pnpm test:m05:config` runs the flow against the cluster. [The model configuration record](docs/m05-model-configuration.md) covers the key path and the OpenClaw findings.
 
-Next is M06, Gateway access and live logs, as described in [the specification](SPEC.md).
+M06 adds live logs and status:
+
+- the instance page shows Gateway readiness, restarts, pods, recent Kubernetes events, and CPU and memory (or "Unavailable" when the cluster has no metrics server)
+- container logs as a bounded snapshot or a live follow stream (server-sent events), with pause, timestamps and a capped buffer; known credential formats are masked
+- the API reads through its own identity, bound read-only in instance namespaces only: no Secrets, no exec
+
+Re-run `infra/dev-k3s/cluster.sh up` once to install the observer role. `pnpm test:m06` runs the flow against the cluster (stop `pnpm dev:worker` first). [The M06 logs record](docs/m06-logs-and-status.md) covers access, limits and redaction.
+
+Next is the rest of M06, private Gateway (Control UI) access through EntroPanel, as described in [the specification](SPEC.md).

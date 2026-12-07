@@ -183,6 +183,92 @@ test("sets a provider key and default model without ever showing the key again",
   expect(config).not.toContain(fakeKey);
 });
 
+test("shows live status and logs, and says plainly when the cluster can't be read", async ({ page }) => {
+  await signIn(page);
+  await settle("E2E Gateway", "RUNNING");
+  await page.getByRole("navigation").getByRole("link", { name: "Instances" }).click();
+  await expect(page.getByRole("heading", { name: "Instances" })).toBeVisible();
+  await page.getByRole("table").getByRole("link", { name: "E2E Gateway" }).click();
+
+  // The e2e API has no cluster connection: everything reads "unavailable", never zero.
+  const status = page.getByRole("region", { name: "Live status" });
+  await expect(status).toContainText("no cluster connection configured");
+  await expect(status.getByRole("definition")).toHaveText(["Unavailable", "Unavailable", "Unavailable", "Unavailable"]);
+  const logs = page.getByRole("region", { name: "Logs" });
+  await expect(logs).toContainText("Logs are unavailable while the cluster can't be read.");
+  await expect(logs.getByRole("button", { name: "Follow" })).toBeDisabled();
+  const direct = await page.evaluate(async () => {
+    const list = (await fetch("/api/v1/instances").then((r) => r.json())) as { data: { id: string; name: string }[] };
+    const id = list.data.find((i) => i.name === "E2E Gateway")!.id;
+    const snapshot = await fetch(`/api/v1/instances/${id}/logs`);
+    const stream = await fetch(`/api/v1/instances/${id}/logs/stream`);
+    return [snapshot.status, (await snapshot.json()).error.code, stream.status];
+  });
+  expect(direct).toEqual([503, "CLUSTER_UNCONFIGURED", 503]);
+
+  // With a cluster (stood in for by the browser), the page shows pods, events, metrics and logs.
+  const pod = "openclaw-gateway-5c9d7-x2x4q";
+  await page.route("**/api/v1/instances/*/status", (route) =>
+    route.fulfill({
+      json: {
+        data: {
+          cluster: "reachable",
+          checkedAt: new Date().toISOString(),
+          pods: [{
+            name: pod, component: "gateway", phase: "Running", ready: true, restarts: 1, terminating: false,
+            createdAt: new Date(Date.now() - 600_000).toISOString(),
+            containers: [{ name: "gateway", init: false, ready: true, restarts: 1, state: "running" }],
+          }],
+          events: [{ type: "Warning", reason: "BackOff", message: "Back-off restarting failed container", object: `Pod/${pod}`, count: 2 }],
+          metrics: { status: "unavailable", reason: "The cluster has no metrics server (metrics.k8s.io is not available)." },
+        },
+      },
+    }),
+  );
+  await page.route("**/api/v1/instances/*/logs?*", (route) =>
+    route.fulfill({
+      json: {
+        data: {
+          target: { pod, container: "gateway", previous: false },
+          lines: [{ time: "2026-12-07T10:00:00.123456789Z", text: "gateway listening on 18789" }, { text: "token=[REDACTED]" }],
+          truncated: false,
+        },
+      },
+    }),
+  );
+  await page.route("**/api/v1/instances/*/logs/stream?*", (route) =>
+    route.fulfill({
+      headers: { "Content-Type": "text/event-stream" },
+      body: [
+        `event: ready\ndata: ${JSON.stringify({ target: { pod, container: "gateway", previous: false }, maxSeconds: 900 })}\n\n`,
+        ": keep-alive\n\n",
+        `event: lines\ndata: ${JSON.stringify([{ time: "2026-12-07T10:00:05Z", text: "agent main ready" }])}\n\n`,
+        `event: end\ndata: ${JSON.stringify({ reason: "ended", message: "The container stopped writing logs (it may have restarted or stopped)." })}\n\n`,
+      ].join(""),
+    }),
+  );
+  await page.reload();
+  await expect(status.getByRole("definition")).toHaveText(["1 of 1", "1", "Unavailable", "Unavailable"]);
+  await expect(status).toContainText("CPU and memory: The cluster has no metrics server");
+  await expect(status.getByRole("table")).toContainText(pod);
+  await expect(status).toContainText("Back-off restarting failed container");
+
+  const view = logs.getByRole("log", { name: "Container log" });
+  await expect(view).toContainText("2026-12-07 10:00:00Z gateway listening on 18789");
+  await expect(view).toContainText("token=[REDACTED]");
+  await logs.getByLabel("Timestamps").uncheck();
+  await expect(view).not.toContainText("2026-12-07");
+
+  await logs.getByRole("button", { name: "Follow" }).click();
+  await expect(view).toContainText("agent main ready");
+  await expect(logs).toContainText("The container stopped writing logs");
+  await expect(logs.getByRole("button", { name: "Follow" })).toBeEnabled();
+  await logs.getByRole("button", { name: "Clear" }).click();
+  await expect(view).toContainText("No lines loaded.");
+  // Nothing from the logs is kept in browser storage.
+  expect(await page.evaluate(() => JSON.stringify(localStorage) + JSON.stringify(sessionStorage))).not.toContain("gateway listening");
+});
+
 test("stops, resizes, retries and deletes an instance", async ({ page }) => {
   await signIn(page);
   await settle("E2E Gateway", "RUNNING");

@@ -9,6 +9,13 @@ import { createMemoryRateLimiter, type RateLimiter } from "../../../packages/aut
 import { createAuthStore, DEFAULT_SESSION_POLICY, SetupAlreadyCompleteError } from "../../../packages/auth/src/store.js";
 import { createTestDatabase } from "../../../packages/database/src/testing.js";
 import { createClusterHealthReader } from "../../../packages/kubernetes/src/health.js";
+import {
+  LogTargetNotFoundError,
+  NoPreviousLogsError,
+  type InstanceObserver,
+  type InstanceStatusSnapshot,
+} from "../../../packages/kubernetes/src/observer.js";
+import { instanceStatus, logSnapshot } from "../../../packages/shared/src/api.js";
 import type { ClusterHealth } from "../../../packages/shared/src/cluster.js";
 import { openclaw_2026_10_34 } from "../../../packages/openclaw-sdk/src/catalog.js";
 import { resourceProfiles } from "../../../packages/kubernetes/src/templates/profiles.js";
@@ -16,6 +23,7 @@ import { loadCredentialKey } from "../../../packages/provisioning/src/credential
 import { createPostgresStore } from "../../../packages/provisioning/src/postgres-store.js";
 import { createApp } from "./app.js";
 import type { ApiConfig } from "./config.js";
+import type { ObserveLimits } from "./routes/observe.js";
 
 const ORIGIN = "http://127.0.0.1:5173";
 const EMAIL = "admin@example.test";
@@ -773,6 +781,219 @@ describe.skipIf(!process.env.DATABASE_URL)("EntroPanel API", () => {
       } finally {
         await pool.query("update instances set organization_id = '00000000-0000-4000-8000-000000000001' where id = $1", [instanceId]);
       }
+    });
+  });
+
+  describe("logs and status", () => {
+    type Accepted = { data: { instanceId: string } };
+    let key = 0;
+    const nextKey = () => ({ "Idempotency-Key": `observe-key-${++key}` });
+    const POD = "openclaw-gateway-7d9f-abcde";
+    const SNAPSHOT: InstanceStatusSnapshot = {
+      pods: [
+        {
+          name: POD,
+          component: "gateway",
+          phase: "Running",
+          ready: true,
+          restarts: 2,
+          createdAt: "2026-12-07T10:00:00.000Z",
+          terminating: false,
+          containers: [{ name: "gateway", init: false, ready: true, restarts: 2, state: "running" }],
+          usage: { cpuMillicores: 12, memoryBytes: 300 * 1024 ** 2 },
+        },
+      ],
+      events: [{ type: "Warning", reason: "BackOff", message: "Back-off restarting failed container", object: `Pod/${POD}`, count: 3 }],
+      metrics: { status: "available", cpuMillicores: 12, memoryBytes: 300 * 1024 ** 2 },
+    };
+
+    /** Stands in for the cluster. Streams send `lines`, then end or stay open until aborted. */
+    function fakeObserver(options: { failStatus?: boolean; streamLines?: number; holdOpen?: boolean } = {}) {
+      const calls: string[] = [];
+      const observer: InstanceObserver = {
+        async status(instanceId) {
+          calls.push(`status:${instanceId}`);
+          if (options.failStatus) throw new Error("connect ECONNREFUSED 10.0.0.1:6443 token=abc");
+          return SNAPSHOT;
+        },
+        async readLogs(instanceId, target, opts) {
+          calls.push(`logs:${instanceId}:${opts.tailLines}:${opts.limitBytes}`);
+          if (target.pod === "gone") throw new LogTargetNotFoundError("That pod no longer exists.");
+          if (target.previous) throw new NoPreviousLogsError();
+          return {
+            target: { pod: target.pod ?? POD, container: target.container ?? "gateway", previous: false },
+            lines: [{ time: "2026-12-07T10:00:01.123456789Z", text: "gateway listening" }, { text: "agent ready" }],
+            truncated: false,
+          };
+        },
+        async followLogs(instanceId, target, opts, signal) {
+          calls.push(`follow:${instanceId}:${opts.tailLines}`);
+          if (target.pod === "gone") throw new LogTargetNotFoundError("That pod no longer exists.");
+          async function* lines() {
+            for (let i = 0; i < (options.streamLines ?? 3); i += 1) yield { text: `line ${i}` };
+            if (options.holdOpen) {
+              await new Promise<void>((resolve) => {
+                if (signal.aborted) resolve();
+                signal.addEventListener("abort", () => resolve(), { once: true });
+              });
+            }
+          }
+          return { target: { pod: POD, container: "gateway", previous: false }, lines: lines() };
+        },
+      };
+      return { observer, calls };
+    }
+
+    const FAST: Partial<ObserveLimits> = { flushMs: 10, heartbeatMs: 50, sessionCheckMs: 30 };
+
+    async function readEvents(response: Response) {
+      const text = await response.text();
+      return text
+        .split("\n\n")
+        .filter((block) => block.includes("data:"))
+        .map((block) => {
+          const event = /^event: (.*)$/m.exec(block)?.[1] ?? "message";
+          const data = block.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).join("\n");
+          return { event, data: JSON.parse(data) as unknown };
+        });
+    }
+
+    async function createInstance(name: string) {
+      const created = await json<Accepted>(call("POST", "/api/v1/instances", { session: admin, body: { name, profile: "small" }, headers: nextKey() }));
+      await pool.query("update instances set initialized_at = now(), observed_state = 'RUNNING' where id = $1", [created.data.instanceId]);
+      return created.data.instanceId;
+    }
+
+    beforeEach(async () => {
+      admin = await sessionFrom(await login());
+    });
+
+    it("reports pods, restarts, events and metrics, and says plainly when they are unavailable", async () => {
+      const id = await createInstance("Watch One");
+      const unconfigured = await json<{ data: { cluster: string; pods: unknown[]; metrics: { status: string } } }>(
+        call("GET", `/api/v1/instances/${id}/status`, { session: admin }),
+      );
+      expect(unconfigured.data).toMatchObject({ cluster: "unconfigured", pods: [], metrics: { status: "unavailable" } });
+
+      const fake = fakeObserver();
+      const withCluster = build({ observer: fake.observer });
+      const status = await call("GET", `/api/v1/instances/${id}/status`, { session: admin }, withCluster);
+      expect(status.headers.get("Cache-Control")).toBe("no-store");
+      const body = await json<{ data: Record<string, unknown> }>(status);
+      expect(instanceStatus.parse(body.data)).toMatchObject({ cluster: "reachable", pods: [{ name: POD, restarts: 2 }], events: [{ reason: "BackOff" }] });
+      const metrics = await json<{ data: Record<string, unknown> }>(call("GET", `/api/v1/instances/${id}/metrics`, { session: admin }, withCluster));
+      expect(metrics.data).toMatchObject({ cluster: "reachable", status: "available", cpuMillicores: 12 });
+
+      // A failing cluster read becomes "unavailable" without leaking upstream details.
+      const failing = build({ observer: fakeObserver({ failStatus: true }).observer });
+      const down = await call("GET", `/api/v1/instances/${id}/status`, { session: admin }, failing);
+      const downText = await down.text();
+      expect(JSON.parse(downText)).toMatchObject({ data: { cluster: "unavailable", metrics: { status: "unavailable" } } });
+      expect(downText).not.toMatch(/ECONNREFUSED|token|10\.0\.0\.1/);
+
+      // Purged instances have nothing to read; the cluster is not asked.
+      await pool.query("update instances set desired_state = 'DELETED', deleted_at = now() where id = $1", [id]);
+      fake.calls.length = 0;
+      expect((await call("GET", `/api/v1/instances/${id}/status`, { session: admin }, withCluster)).status).toBe(404);
+      expect((await call("GET", `/api/v1/instances/${id}/logs`, { session: admin }, withCluster)).status).toBe(404);
+      expect(fake.calls).toEqual([]);
+    });
+
+    it("returns bounded, audited log snapshots and maps missing targets", async () => {
+      const id = await createInstance("Watch Two");
+      const none = await call("GET", `/api/v1/instances/${id}/logs`, { session: admin });
+      expect(none.status).toBe(503);
+      expect(await none.json()).toMatchObject({ error: { code: "CLUSTER_UNCONFIGURED" } });
+
+      const fake = fakeObserver();
+      const withCluster = build({ observer: fake.observer, observeLimits: { requestsPerMinute: 4 } });
+      const get = (query = "") => call("GET", `/api/v1/instances/${id}/logs${query}`, { session: admin }, withCluster);
+
+      const snapshot = await get("?tailLines=50");
+      expect(snapshot.status).toBe(200);
+      expect(logSnapshot.parse((await json<{ data: unknown }>(snapshot)).data)).toMatchObject({
+        target: { pod: POD, container: "gateway" },
+        lines: [{ text: "gateway listening" }, { text: "agent ready" }],
+      });
+      expect(fake.calls).toContain(`logs:${id}:50:${512 * 1024}`);
+      expect((await get("?tailLines=5000")).status).toBe(400);
+      expect((await get("?previous=maybe")).status).toBe(400);
+      expect(await json(get("?pod=gone"))).toMatchObject({ error: { code: "LOG_TARGET_NOT_FOUND" } });
+      expect(await json(get("?previous=true"))).toMatchObject({ error: { code: "NO_PREVIOUS_LOGS" } });
+      // Four log requests per minute in this test (invalid queries don't count); the fifth is refused.
+      await get();
+      const limited = await get();
+      expect(limited.status).toBe(429);
+      expect(limited.headers.get("Retry-After")).toMatch(/^\d+$/);
+
+      // Every read is audited with its target, never with log text.
+      const { rows } = await pool.query<{ action: string; metadata_json: Record<string, unknown> }>(
+        "select action, metadata_json from audit_logs where target_id = $1 and action like 'instance.logs.%' order by created_at",
+        [id],
+      );
+      expect(rows[0]).toMatchObject({ action: "instance.logs.read", metadata_json: { pod: POD, container: "gateway", tailLines: 50 } });
+      expect(JSON.stringify(rows)).not.toContain("gateway listening");
+
+      // Other organizations' instances are not found.
+      await pool.query(
+        "insert into organizations (id, name, slug) values ('00000000-0000-4000-8000-000000000004', 'Fourth', 'fourth') on conflict do nothing",
+      );
+      await pool.query("update instances set organization_id = '00000000-0000-4000-8000-000000000004' where id = $1", [id]);
+      const other = build({ observer: fake.observer });
+      for (const path of ["status", "metrics", "logs", "logs/stream"]) {
+        expect((await call("GET", `/api/v1/instances/${id}/${path}`, { session: admin }, other)).status, path).toBe(404);
+      }
+    });
+
+    it("streams logs as server-sent events within time, size and session limits", async () => {
+      const id = await createInstance("Watch Three");
+      const ended = build({ observer: fakeObserver({ streamLines: 3 }).observer, observeLimits: FAST });
+      const stream = await call("GET", `/api/v1/instances/${id}/logs/stream?tailLines=10`, { session: admin }, ended);
+      expect(stream.status).toBe(200);
+      expect(stream.headers.get("Content-Type")).toContain("text/event-stream");
+      expect(stream.headers.get("Cache-Control")).toBe("no-store");
+      const events = await readEvents(stream);
+      expect(events[0]).toMatchObject({ event: "ready", data: { target: { pod: POD, container: "gateway" } } });
+      expect(events.filter((e) => e.event === "lines").flatMap((e) => e.data as { text: string }[]).map((l) => l.text)).toEqual(["line 0", "line 1", "line 2"]);
+      expect(events.at(-1)).toMatchObject({ event: "end", data: { reason: "ended" } });
+
+      // Size limit.
+      const big = build({ observer: fakeObserver({ streamLines: 1000, holdOpen: true }).observer, observeLimits: { ...FAST, streamMaxBytes: 2000 } });
+      const sized = await readEvents(await call("GET", `/api/v1/instances/${id}/logs/stream`, { session: admin }, big));
+      expect(sized.at(-1)).toMatchObject({ event: "end", data: { reason: "limit" } });
+
+      // Time limit.
+      const slow = build({ observer: fakeObserver({ holdOpen: true }).observer, observeLimits: { ...FAST, streamMaxMs: 200 } });
+      const timed = await readEvents(await call("GET", `/api/v1/instances/${id}/logs/stream`, { session: admin }, slow));
+      expect(timed.at(-1)).toMatchObject({ event: "end", data: { reason: "timeout" } });
+
+      // One open stream per user here: a second one is refused until the first closes.
+      const held = build({ observer: fakeObserver({ holdOpen: true }).observer, observeLimits: { ...FAST, maxStreamsPerUser: 1 } });
+      const first = await call("GET", `/api/v1/instances/${id}/logs/stream`, { session: admin }, held);
+      const second = await call("GET", `/api/v1/instances/${id}/logs/stream`, { session: admin }, held);
+      expect(second.status).toBe(429);
+      expect(await second.json()).toMatchObject({ error: { code: "TOO_MANY_STREAMS" } });
+      await first.body!.cancel();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const third = await call("GET", `/api/v1/instances/${id}/logs/stream`, { session: admin }, held);
+      expect(third.status).toBe(200);
+
+      // Signing out ends the open stream.
+      const logout = call("POST", "/api/v1/auth/logout", { session: admin });
+      const closed = readEvents(third);
+      await logout;
+      expect((await closed).at(-1)).toMatchObject({ event: "end", data: { reason: "session" } });
+
+      // Missing targets fail before the stream starts, with a JSON error.
+      admin = await sessionFrom(await login());
+      const missing = await call("GET", `/api/v1/instances/${id}/logs/stream?pod=gone`, { session: admin }, ended);
+      expect(missing.status).toBe(404);
+      expect(await missing.json()).toMatchObject({ error: { code: "LOG_TARGET_NOT_FOUND" } });
+      const { rows } = await pool.query<{ n: number }>(
+        "select count(*)::int as n from audit_logs where target_id = $1 and action = 'instance.logs.stream'",
+        [id],
+      );
+      expect(rows[0]!.n).toBe(5);
     });
   });
 

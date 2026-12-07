@@ -61,6 +61,10 @@ if (!kubeconfigPath) {
       serviceAccount: process.env.ENTRO_WORKER_SERVICE_ACCOUNT ?? "entropanel-worker",
       namespace: process.env.ENTRO_WORKER_NAMESPACE ?? "entropanel-system",
     },
+    observer: {
+      serviceAccount: process.env.ENTRO_OBSERVER_SERVICE_ACCOUNT ?? "entropanel-readonly",
+      namespace: process.env.ENTRO_WORKER_NAMESPACE ?? "entropanel-system",
+    },
     leaseMs: positiveInt("ENTRO_WORKER_LEASE_MS", 60_000),
     recoveryIntervalMs: positiveInt("ENTRO_WORKER_RECOVERY_INTERVAL_MS", 15_000),
     queuedGraceMs: positiveInt("ENTRO_WORKER_QUEUED_GRACE_MS", 30_000),

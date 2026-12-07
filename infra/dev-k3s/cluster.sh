@@ -58,12 +58,14 @@ up() {
   write_sa_kubeconfig entropanel-worker "$WORKER_KUBECONFIG_OUT"
   echo "Cluster ready."
   echo "  Admin kubeconfig (operator only): $KUBECONFIG_OUT"
-  echo "  EntroPanel API kubeconfig (GET /version only, token valid ${PANEL_TOKEN_TTL}): $PANEL_KUBECONFIG_OUT"
+  echo "  EntroPanel API kubeconfig (GET /version, plus read-only status and logs in instance namespaces, token valid ${PANEL_TOKEN_TTL}): $PANEL_KUBECONFIG_OUT"
   echo "  EntroPanel worker kubeconfig (instance namespaces only, token valid ${PANEL_TOKEN_TTL}): $WORKER_KUBECONFIG_OUT"
 }
 
-# Scoped credential for the EntroPanel API: a ServiceAccount allowed only GET /version,
+# Scoped credential for the EntroPanel API: a ServiceAccount allowed only GET /version cluster-wide,
 # with a time-limited token and TLS verification against the cluster CA. Re-run `up` to renew.
+# Read access to an instance (pods, logs, events, metrics) comes from a RoleBinding the worker
+# creates in that instance's namespace only (rbac/worker.yaml, entropanel-instance-observer).
 PANEL_KUBECONFIG_OUT="$ROOT/.kube/entropanel-readonly"
 PANEL_TOKEN_TTL="168h"
 write_panel_kubeconfig() {

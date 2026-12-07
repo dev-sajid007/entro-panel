@@ -18,6 +18,8 @@ export async function createTestDatabase(baseUrl: string) {
   await migrate(db, { migrationsFolder: fileURLToPath(new URL("../migrations/", import.meta.url)) });
   return {
     pool,
+    /** Connection string of the throwaway database, for child processes such as a worker. */
+    url: url.toString(),
     async drop() {
       await pool.end();
       await admin.query(`drop database if exists ${name} with (force)`);

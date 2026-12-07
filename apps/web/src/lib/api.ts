@@ -76,3 +76,55 @@ export function errorMessage(error: unknown): string {
   if (error instanceof ApiError) return error.message;
   return "Something went wrong. Try again.";
 }
+
+export interface ServerEvent {
+  readonly event: string;
+  readonly data: string;
+}
+
+/**
+ * Opens a server-sent event stream with fetch rather than EventSource, so error responses keep
+ * their message, nothing reconnects on its own, and the caller can stop it with `signal`.
+ * Resolves when the stream ends.
+ */
+export async function streamEvents(path: string, signal: AbortSignal, onEvent: (event: ServerEvent) => void): Promise<void> {
+  let response: Response;
+  try {
+    response = await fetch(`/api/v1${path}`, { headers: { Accept: "text/event-stream" }, credentials: "same-origin", signal });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") throw error;
+    throw new ApiError(0, "NETWORK", "Can't reach the EntroPanel API. Check that it is running.");
+  }
+  if (!response.ok || !response.body) {
+    const payload: unknown = await response.json().catch(() => undefined);
+    const parsed = apiErrorBody.safeParse(payload);
+    if (response.status === 401) onUnauthenticated?.();
+    throw parsed.success
+      ? new ApiError(response.status, parsed.data.error.code, parsed.data.error.message, parsed.data.error.fields, parsed.data.error.retryAfterSeconds)
+      : new ApiError(response.status, "UNKNOWN", "The API returned an unexpected error.");
+  }
+
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += value.replaceAll("\r\n", "\n");
+    let boundary: number;
+    while ((boundary = buffer.indexOf("\n\n")) >= 0) {
+      const block = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      let event = "message";
+      const data: string[] = [];
+      for (const line of block.split("\n")) {
+        if (line.startsWith(":")) continue;
+        const colon = line.indexOf(":");
+        const field = colon < 0 ? line : line.slice(0, colon);
+        const content = colon < 0 ? "" : line.slice(colon + 1).replace(/^ /, "");
+        if (field === "event") event = content;
+        else if (field === "data") data.push(content);
+      }
+      if (data.length) onEvent({ event, data: data.join("\n") });
+    }
+  }
+}

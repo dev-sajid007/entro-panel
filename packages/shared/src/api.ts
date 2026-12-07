@@ -163,3 +163,59 @@ export const auditEntry = z.object({
   createdAt: timestamp,
 });
 export type AuditEntry = z.infer<typeof auditEntry>;
+
+const containerStatus = z.object({
+  name: z.string(),
+  init: z.boolean(),
+  ready: z.boolean(),
+  restarts: z.number().int(),
+  state: z.enum(["running", "waiting", "terminated", "unknown"]),
+  reason: z.string().optional(),
+  message: z.string().optional(),
+  exitCode: z.number().int().optional(),
+  startedAt: timestamp.optional(),
+  lastTermination: z.object({ reason: z.string().optional(), exitCode: z.number().int().optional(), finishedAt: timestamp.optional() }).optional(),
+});
+
+/** Live workload status. `cluster` is "unavailable" when the API can't read the cluster; metrics may be missing on their own. */
+export const instanceStatus = z.object({
+  cluster: z.enum(["reachable", "unavailable", "unconfigured"]),
+  checkedAt: timestamp,
+  pods: z.array(z.object({
+    name: z.string(),
+    component: z.string().optional(),
+    phase: z.string(),
+    ready: z.boolean(),
+    restarts: z.number().int(),
+    createdAt: timestamp.optional(),
+    terminating: z.boolean(),
+    containers: z.array(containerStatus),
+    usage: z.object({ cpuMillicores: z.number(), memoryBytes: z.number() }).optional(),
+  })),
+  events: z.array(z.object({
+    type: z.string(),
+    reason: z.string(),
+    message: z.string(),
+    object: z.string(),
+    count: z.number().int(),
+    lastSeen: timestamp.optional(),
+  })),
+  metrics: z.discriminatedUnion("status", [
+    z.object({ status: z.literal("available"), cpuMillicores: z.number(), memoryBytes: z.number(), sampledAt: timestamp.optional(), windowSeconds: z.number().optional() }),
+    z.object({ status: z.literal("unavailable"), reason: z.string() }),
+  ]),
+});
+export type InstanceStatus = z.infer<typeof instanceStatus>;
+
+export const logLine = z.object({ time: timestamp.optional(), text: z.string() });
+export type LogLine = z.infer<typeof logLine>;
+
+export const logTarget = z.object({ pod: z.string(), container: z.string(), previous: z.boolean() });
+
+/** A bounded snapshot of recent container log lines, redacted where feasible. */
+export const logSnapshot = z.object({
+  target: logTarget,
+  lines: z.array(logLine),
+  truncated: z.boolean(),
+});
+export type LogSnapshot = z.infer<typeof logSnapshot>;

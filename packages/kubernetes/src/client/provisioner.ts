@@ -10,7 +10,7 @@ import {
   type V1Namespace,
   type V1Secret,
 } from "@kubernetes/client-node";
-import { buildWorkerRoleBinding, PROVIDER_SECRET, type InstanceResources, type WorkerIdentity } from "../templates/instance.js";
+import { buildObserverRoleBinding, buildWorkerRoleBinding, PROVIDER_SECRET, type InstanceResources, type WorkerIdentity } from "../templates/instance.js";
 import { COMPONENT_LABEL, FIELD_MANAGER, instanceLabels, instanceNamespace, isManagedBy } from "../templates/labels.js";
 
 /** An object with the instance's name exists but EntroPanel did not create it for this instance. */
@@ -30,6 +30,8 @@ export class CleanupTimeoutError extends Error {
 
 export interface ProvisionerOptions {
   readonly worker: WorkerIdentity;
+  /** The API's read-only identity, bound to the observer role in each instance namespace. Omit to skip. */
+  readonly observer?: WorkerIdentity;
   /** Overall wait for namespace and volume deletion. */
   readonly cleanupTimeoutMs?: number;
   readonly pollIntervalMs?: number;
@@ -48,6 +50,11 @@ export interface CleanupResult {
 export interface InstanceProvisioner {
   /** Namespace, worker RoleBinding, quota, limits, service account, network policies and PVCs. Idempotent. */
   provisionBaseline(instanceId: string, resources: InstanceResources): Promise<void>;
+  /**
+   * Binds the API's read-only identity in the instance namespace (no-op without an observer).
+   * Idempotent; also run on later operations so instances created before M06 get the binding.
+   */
+  ensureObserverAccess(instanceId: string): Promise<void>;
   /** Creates the Gateway Secret once. An existing Secret is never overwritten (rotation is a separate flow). */
   ensureSecret(secret: V1Secret): Promise<SecretOutcome>;
   /** Server-side apply of managed objects; `dryRun` runs admission (Pod Security, quota) without persisting. */
@@ -165,6 +172,11 @@ export function createInstanceProvisioner(config: KubeConfig, options: Provision
       await apply([buildWorkerRoleBinding(instanceId, options.worker)]);
       // The worker's in-namespace permissions come from the binding just created.
       await apply(resources.baseline, { retryForbidden: true });
+      if (options.observer) await apply([buildObserverRoleBinding(instanceId, options.observer)]);
+    },
+
+    async ensureObserverAccess(instanceId) {
+      if (options.observer) await apply([buildObserverRoleBinding(instanceId, options.observer)]);
     },
 
     async updateProviderSecret(instanceId, set, remove) {

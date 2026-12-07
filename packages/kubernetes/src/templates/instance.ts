@@ -41,6 +41,9 @@ export const INIT_JOB = "init-config";
 export const WORKER_ROLE_BINDING = "entropanel-worker";
 /** ClusterRole granting the worker its in-namespace permissions; bound per instance namespace. */
 export const INSTANCE_MANAGER_ROLE = "entropanel-instance-manager";
+export const OBSERVER_ROLE_BINDING = "entropanel-observer";
+/** Read-only ClusterRole (pods, pod logs, events, pod metrics) bound per instance namespace for the API. */
+export const INSTANCE_OBSERVER_ROLE = "entropanel-instance-observer";
 export const PVC = { state: "state", authState: "auth-state", updateCaptures: "update-captures" } as const;
 
 export interface InstanceInput {
@@ -366,6 +369,21 @@ export function buildWorkerRoleBinding(instanceId: string, worker: WorkerIdentit
     },
     roleRef: { apiGroup: "rbac.authorization.k8s.io", kind: "ClusterRole", name: INSTANCE_MANAGER_ROLE },
     subjects: [{ kind: "ServiceAccount", name: worker.serviceAccount, namespace: worker.namespace }],
+  };
+}
+
+/** Lets the API's read-only identity see this instance's pods, logs, events and metrics, and nothing else. */
+export function buildObserverRoleBinding(instanceId: string, observer: WorkerIdentity): V1RoleBinding {
+  return {
+    apiVersion: "rbac.authorization.k8s.io/v1",
+    kind: "RoleBinding",
+    metadata: {
+      name: OBSERVER_ROLE_BINDING,
+      namespace: instanceNamespace(instanceId),
+      labels: { ...instanceLabels(instanceId), [COMPONENT_LABEL]: "rbac" },
+    },
+    roleRef: { apiGroup: "rbac.authorization.k8s.io", kind: "ClusterRole", name: INSTANCE_OBSERVER_ROLE },
+    subjects: [{ kind: "ServiceAccount", name: observer.serviceAccount, namespace: observer.namespace }],
   };
 }
 

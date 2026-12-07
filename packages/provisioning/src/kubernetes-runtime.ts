@@ -85,6 +85,7 @@ export function createKubernetesRuntime(options: KubernetesRuntimeOptions): Inst
     },
 
     async deployGateway(context, heartbeat) {
+      await provisioner.ensureObserverAccess(context.instanceId);
       await provisioner.apply(resources(context).gateway);
       await waitFor(
         timeouts.gatewayMs,
@@ -103,6 +104,7 @@ export function createKubernetesRuntime(options: KubernetesRuntimeOptions): Inst
     },
 
     async applyStoppedGateway(context) {
+      await provisioner.ensureObserverAccess(context.instanceId);
       await provisioner.apply(resources(context, { replicas: 0 }).gateway);
     },
 
